@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ipaddress
 import json
 import os
-import re
+import socket
+import stat
 import sys
 import threading
 import time
@@ -16,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from .access_log import JsonAccessLogger, load_access_log_config
+from .access_log import JsonAccessLogger, current_upstream_audit, load_access_log_config
 from .auth import AuthError, OperatorContext, authenticate_authorization_header, load_token_records, local_operator_context
 from .config import ServiceConfig, TransportConfig, load_service_config, load_transport_config
 from .kingdee_client import KingdeeWebAPIClient
@@ -40,6 +42,19 @@ PROTOCOL_VERSION = "2025-03-26"
 class KingdeeThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = int(os.getenv("MCP_HTTP_REQUEST_QUEUE_SIZE", "128") or "128")
+
+
+class CloudflareOriginServer(KingdeeThreadingHTTPServer):
+    address_family = socket.AF_UNIX
+
+    def server_bind(self) -> None:
+        parent = Path(self.server_address).parent.stat()
+        if parent.st_uid != os.geteuid() or stat.S_IMODE(parent.st_mode) != 0o700:
+            raise PermissionError("Cloudflare origin socket directory must be owned by the service and have mode 0700")
+        self.socket.bind(self.server_address)
+        os.chmod(self.server_address, 0o600)
+        self.server_name = "localhost"
+        self.server_port = 0
 
 
 class AsyncLoopRunner:
@@ -159,7 +174,7 @@ class KingdeeLiteApplication:
             return local_operator_context(self.auth.default_kingdee_username)
         if not self.auth.token_config:
             raise AuthError("MCP_TOKEN_CONFIG is required unless MCP_AUTH_DISABLED=true")
-        authorization = headers.get("Authorization") or headers.get("authorization") or ""
+        authorization = next((value for key, value in headers.items() if key.lower() == "authorization"), "")
         context = authenticate_authorization_header(self.auth.records_for_request(), authorization)
         if context is None:
             raise AuthError("missing or invalid Bearer token")
@@ -209,6 +224,9 @@ class KingdeeLiteApplication:
             coerced = coerce_arguments(tool.input_schema, arguments)
         except Exception as exc:
             return tool_result({"ok": False, "error": {"type": "invalid_arguments", "message": str(exc)}}, is_error=True)
+        if name in {"kingdee_workflow_task", "kingdee_workflow_approve"}:
+            if audit := current_upstream_audit.get():
+                audit.task_ref = audit.fingerprint("workflow-task", coerced.get("task_id"))
         acquired = self._tool_semaphore.acquire(timeout=float(os.getenv("MCP_TOOL_QUEUE_TIMEOUT_SECONDS", "3") or "3"))
         if not acquired:
             return tool_result({"ok": False, "error": {"type": "server_busy", "message": "Server is busy; retry later"}}, is_error=True)
@@ -339,19 +357,9 @@ def jsonrpc_error(request_id: Any, code: int, message: str, data: dict[str, Any]
     return {"jsonrpc": "2.0", "id": request_id, "error": payload}
 
 
-_REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _ROLE_PRECEDENCE = ("high", "all", "*", "ops", "write", "full-read", "read-all", "read", "core")
-
-
-def access_request_id(headers: dict[str, str]) -> str:
-    supplied = next(
-        (value for key, value in headers.items() if key.lower() == "x-request-id"),
-        "",
-    )
-    supplied = supplied.strip()
-    if _REQUEST_ID_PATTERN.fullmatch(supplied):
-        return supplied
-    return uuid.uuid4().hex
+_MCP_METHODS = {"initialize", "ping", "tools/list", "tools/call", "resources/list",
+                "prompts/list", "notifications/initialized"}
 
 
 def access_role(context: OperatorContext | None) -> str | None:
@@ -379,12 +387,14 @@ def access_request_metadata(body: bytes | None) -> tuple[str | None, str | None]
         return None, None
     if not isinstance(request, dict):
         return None, None
-    method = str(request.get("method") or "").strip() or None
+    method = request.get("method")
+    if not isinstance(method, str) or method not in _MCP_METHODS:
+        return "unknown_method", None
     params = request.get("params")
     if method != "tools/call" or not isinstance(params, dict):
-        return method, None
-    tool_name = str(params.get("name") or "").strip() or None
-    return method, tool_name
+        return method, "unknown_tool" if method == "tools/call" else None
+    tool_name = str(params.get("name") or "").strip()
+    return method, tool_name if tool_name in ALL_LIGHTWEIGHT_TOOL_NAMES else "unknown_tool"
 
 
 def access_response_status(
@@ -395,6 +405,8 @@ def access_response_status(
     if http_status >= HTTPStatus.BAD_REQUEST:
         error_type = str(payload.get("error") or "http_error")
         return "error", error_type
+    if "error" in payload:
+        return "error", "jsonrpc_error"
     if mcp_method != "tools/call":
         return "success", None
     result = payload.get("result")
@@ -418,14 +430,18 @@ def process_http_request(app: KingdeeLiteApplication, *, method: str, path: str,
         context = app.context_from_headers(headers)
     except AuthError as exc:
         return HTTPStatus.UNAUTHORIZED, {"error": "missing_or_invalid_bearer", "message": str(exc)}
+    if audit := current_upstream_audit.get():
+        audit.operator_context = context
     if method == "GET":
         return HTTPStatus.OK, {"ok": True, **app.initialize_result(), "auth": {"operator": context.operator, "kingdee_username": context.kingdee_username}}
     if method != "POST":
         return HTTPStatus.METHOD_NOT_ALLOWED, {"error": "method_not_allowed"}
     try:
         request = json.loads((body or b"").decode("utf-8"))
-    except json.JSONDecodeError:
+    except (UnicodeDecodeError, json.JSONDecodeError):
         return HTTPStatus.BAD_REQUEST, {"error": "invalid_json"}
+    if not isinstance(request, dict):
+        return HTTPStatus.BAD_REQUEST, {"error": "invalid_jsonrpc"}
     response = app.dispatch(request, context)
     if response is None:
         return HTTPStatus.ACCEPTED, {"ok": True}
@@ -437,6 +453,23 @@ def _build_http_handler(app: KingdeeLiteApplication) -> type[BaseHTTPRequestHand
         server_version = "KingdeeMCPLite/1.0"
         cors_allow_headers = "Authorization, Content-Type, Accept, X-Request-ID, CF-Access-Client-Id, CF-Access-Client-Secret, Mcp-Session-Id, mcp-session-id"
         cors_allow_methods = "GET, POST, OPTIONS"
+        timeout = 30
+
+        def address_string(self) -> str:
+            return self.client_address[0] if isinstance(self.client_address, tuple) else "unix"
+
+        def _source(self) -> dict[str, str | None]:
+            if not isinstance(self.server, CloudflareOriginServer):
+                return {"peer_ip": self.address_string(), "client_ip": self.address_string(),
+                        "source": "direct"}
+            values = self.headers.get_all("CF-Connecting-IP") or []
+            client_ip = None
+            if len(values) == 1 and "%" not in values[0]:
+                try:
+                    client_ip = str(ipaddress.ip_address(values[0]))
+                except ValueError:
+                    pass
+            return {"peer_ip": None, "client_ip": client_ip, "source": "cloudflare_unix"}
 
         def _cors_origin(self) -> str | None:
             origin = self.headers.get("Origin")
@@ -472,24 +505,17 @@ def _build_http_handler(app: KingdeeLiteApplication) -> type[BaseHTTPRequestHand
                 self.end_headers()
                 if body:
                     self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
                 return len(body), False
             return len(body), True
-
-        def _access_context(self, headers: dict[str, str]) -> OperatorContext | None:
-            if self.path != app.transport_config.path:
-                return None
-            try:
-                return app.context_from_headers(headers)
-            except AuthError:
-                return None
 
         def _handle_json_request(self, method: str, body: bytes | None = None) -> None:
             started = time.monotonic()
             headers = {key: value for key, value in self.headers.items()}
-            request_id = access_request_id(headers)
+            request_id = uuid.uuid4().hex
             mcp_method, tool_name = access_request_metadata(body)
-            context = self._access_context(headers) if method != "OPTIONS" else None
+            audit = app.access_logger.upstream_audit(request_id)
+            audit_token = current_upstream_audit.set(audit)
             error_type: str | None = None
             try:
                 http_status, payload = process_http_request(
@@ -517,7 +543,10 @@ def _build_http_handler(app: KingdeeLiteApplication) -> type[BaseHTTPRequestHand
                     file=sys.stderr,
                     flush=True,
                 )
+            finally:
+                current_upstream_audit.reset(audit_token)
 
+            context = audit.operator_context
             response_bytes, delivered = self._send_json(http_status, payload, request_id)
             if not delivered:
                 status = "client_disconnected"
@@ -526,6 +555,7 @@ def _build_http_handler(app: KingdeeLiteApplication) -> type[BaseHTTPRequestHand
                 app.access_logger.write(
                     {
                         "request_id": request_id,
+                        **self._source(),
                         "user": context.operator if context else None,
                         "kingdee_username": context.kingdee_username if context else None,
                         "role": access_role(context),
@@ -536,6 +566,9 @@ def _build_http_handler(app: KingdeeLiteApplication) -> type[BaseHTTPRequestHand
                         "status": status,
                         "http_status": int(http_status),
                         "error_type": error_type,
+                        "task_ref": audit.task_ref,
+                        "upstream": [dict(event) for event in audit.events],
+                        "upstream_truncated": audit.total > len(audit.events),
                     }
                 )
 
@@ -543,8 +576,41 @@ def _build_http_handler(app: KingdeeLiteApplication) -> type[BaseHTTPRequestHand
             self._handle_json_request("GET")
 
         def do_POST(self) -> None:  # noqa: N802
-            length = int(self.headers.get("Content-Length", "0") or "0")
-            self._handle_json_request("POST", self.rfile.read(length))
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                if length < 0:
+                    raise ValueError
+            except ValueError:
+                self.send_error(HTTPStatus.BAD_REQUEST)
+                return
+            try:
+                body = self.rfile.read(length)
+            except TimeoutError:
+                self.send_error(HTTPStatus.REQUEST_TIMEOUT)
+                return
+            except ConnectionError:
+                self.send_error(HTTPStatus.BAD_REQUEST)
+                return
+            if len(body) != length:
+                self.send_error(HTTPStatus.BAD_REQUEST)
+                return
+            self._handle_json_request("POST", body)
+
+        def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+            request_id = uuid.uuid4().hex
+            if not hasattr(self, "headers"):
+                self.headers = self.MessageClass()
+            if not hasattr(self, "requestline"):
+                self.requestline = ""
+            self.close_connection = True
+            size, delivered = self._send_json(code, {"error": "http_rejected"}, request_id)
+            app.access_logger.write({
+                "request_id": request_id, **self._source(), "user": None, "kingdee_username": None,
+                "role": None, "tool_name": None, "mcp_method": None, "duration_ms": None,
+                "response_bytes": size, "status": "error" if delivered else "client_disconnected",
+                "http_status": int(code),
+                "error_type": "request_timeout" if code == HTTPStatus.REQUEST_TIMEOUT else "http_rejected",
+            })
 
         def do_OPTIONS(self) -> None:  # noqa: N802
             self._handle_json_request("OPTIONS")
@@ -562,13 +628,26 @@ def create_http_server(host: str, port: int, app: KingdeeLiteApplication | None 
 
 def run_http_server(host: str, port: int, app: KingdeeLiteApplication | None = None) -> int:
     application = app or KingdeeLiteApplication()
-    server = KingdeeThreadingHTTPServer((host, port), _build_http_handler(application))
-    print(json.dumps({"server": SERVER_NAME, "mode": "http", "host": host, "port": port, "path": application.transport_config.path, "auth": application.auth.summary()}, ensure_ascii=False), flush=True)
+    server = create_http_server(host, port, application)
+    socket_path = os.getenv("MCP_CLOUDFLARE_SOCKET", "")
+    origin = None
+    origin_thread = None
     try:
+        if socket_path:
+            origin = CloudflareOriginServer(socket_path, _build_http_handler(application))
+            origin_thread = threading.Thread(target=origin.serve_forever, daemon=True)
+            origin_thread.start()
+        print(json.dumps({"server": SERVER_NAME, "mode": "http", "host": host, "port": port,
+                          "cloudflare_socket": bool(origin), "path": application.transport_config.path,
+                          "auth": application.auth.summary()}, ensure_ascii=False), flush=True)
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if origin is not None and origin_thread is not None:
+            origin.shutdown()
+            origin.server_close()
+            Path(socket_path).unlink(missing_ok=True)
         server.server_close()
         application.close()
     return 0

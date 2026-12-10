@@ -27,7 +27,10 @@ retention are deleted during startup and rollover.
 {
   "timestamp": "2026-08-13T08:00:00.000Z",
   "event": "mcp_access",
-  "request_id": "workbuddy-7f95c0",
+  "request_id": "0123456789abcdef0123456789abcdef",
+  "source": "cloudflare_unix",
+  "peer_ip": null,
+  "client_ip": "203.0.113.25",
   "user": "alice",
   "kingdee_username": "alice",
   "role": "read",
@@ -37,7 +40,16 @@ retention are deleted during startup and rollover.
   "response_bytes": 946,
   "status": "success",
   "http_status": 200,
-  "error_type": null
+  "error_type": null,
+  "task_ref": null,
+  "upstream": [
+    {
+      "action": "query",
+      "request_id": "0123456789abcdef0123456789abcdef.1",
+      "http_status": 200
+    }
+  ],
+  "upstream_truncated": false
 }
 ```
 
@@ -49,8 +61,16 @@ retention are deleted during startup and rollover.
   malformed, authentication, transport, or other non-tool failures.
 - `status`: `success`, `error`, or `client_disconnected`.
 - `error_type`: protocol/tool error category without sensitive payload data.
-- `request_id`: a safe incoming `X-Request-ID`, or a generated 32-character
-  hexadecimal id. The response includes the same `X-Request-ID`.
+- `request_id`: a server-generated 32-character hexadecimal ID returned in
+  the response's `X-Request-ID`.
+- `source`, `peer_ip`, `client_ip`: direct TCP requests record the socket peer
+  as both IP fields. The protected Cloudflare Unix socket has no peer IP and
+  accepts a single valid `CF-Connecting-IP` as the client IP.
+- `upstream`: bounded WebAPI attempts with their correlation IDs and available
+  HTTP status. When configured, the logger adds keyed fingerprints for relevant
+  business identifiers and `task_ref` for a workflow task. See
+  [the audit configuration](configuration.md#structured-access-logging) for correlation
+  and rollout details.
 
 The log deliberately excludes Authorization headers, Bearer tokens, AppSecret,
 cookies, Kingdee session ids, tool arguments, and full business responses.
@@ -79,7 +99,7 @@ jq -r 'select(.status != "success") | [.user, .tool_name, .error_type] | @tsv' \
 Find one request across client and server logs:
 
 ```bash
-jq -c 'select(.request_id == "workbuddy-7f95c0")' \
+jq -c 'select(.request_id == "0123456789abcdef0123456789abcdef")' \
   /var/log/kingdee-mcp/access.jsonl
 ```
 

@@ -12,6 +12,7 @@ services:
     pids_limit: 64
     volumes:
       - /etc/cloudflared/kingdee-mcp.token:/run/secrets/cloudflared_tunnel_token:ro
+      - /var/lib/kingdee-mcp-origin:/run/kingdee-mcp-origin:ro
     command:
       - tunnel
       - --no-autoupdate

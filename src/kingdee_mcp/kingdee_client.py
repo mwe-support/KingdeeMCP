@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import httpx
 
+from .access_log import record_upstream_status, upstream_request_headers
 from .auth import OperatorContext
 from .config import ServiceConfig
 from .kingdee_session import KingdeeSessionManager
@@ -46,6 +47,18 @@ _SESSION_EXPIRED_MARKERS = (
     "invalid session",
     "kdsvcsessionid",
 )
+
+
+def _record_response(response: httpx.Response, *, decode: bool = False) -> Any:
+    request_id = response.request.headers.get("X-Request-ID")
+    payload = None
+    try:
+        if decode:
+            response.raise_for_status()
+            payload = response.json()
+        return payload
+    finally:
+        record_upstream_status(request_id, response.status_code, payload)
 
 
 class KingdeeWebAPIClient:
@@ -126,17 +139,17 @@ class KingdeeWebAPIClient:
                 resp = await client.post(
                     self.url(ep_key),
                     data={"data": json.dumps(request_data, ensure_ascii=False)},
-                    headers={"Cookie": cookie_header},
+                    headers=upstream_request_headers(ep_key, {"Cookie": cookie_header}, request_data),
                 )
                 if self.is_session_expired_response(resp):
+                    _record_response(resp)
                     cookie_header = await self.refresh_cookie_header(context)
                     resp = await client.post(
                         self.url(ep_key),
                         data={"data": json.dumps(request_data, ensure_ascii=False)},
-                        headers={"Cookie": cookie_header},
+                        headers=upstream_request_headers(ep_key, {"Cookie": cookie_header}, request_data),
                     )
-                resp.raise_for_status()
-                return resp.json()
+                return _record_response(resp, decode=True)
 
     async def raw(self, ep_key: str, form_id: str, data_obj: dict[str, Any], context: OperatorContext) -> Any:
         body = json.dumps({"formid": form_id, "data": json.dumps(data_obj, ensure_ascii=False)}, ensure_ascii=False)
@@ -150,23 +163,23 @@ class KingdeeWebAPIClient:
                 resp = await client.post(
                     self.url(ep_key),
                     content=body.encode("utf-8"),
-                    headers={
+                    headers=upstream_request_headers(ep_key, {
                         "Content-Type": "application/json; charset=utf-8",
                         "Cookie": cookie_header,
-                    },
+                    }, data_obj, form_id=form_id),
                 )
                 if self.is_session_expired_response(resp):
+                    _record_response(resp)
                     cookie_header = await self.refresh_cookie_header(context)
                     resp = await client.post(
                         self.url(ep_key),
                         content=body.encode("utf-8"),
-                        headers={
+                        headers=upstream_request_headers(ep_key, {
                             "Content-Type": "application/json; charset=utf-8",
                             "Cookie": cookie_header,
-                        },
+                        }, data_obj, form_id=form_id),
                     )
-                resp.raise_for_status()
-                return resp.json()
+                return _record_response(resp, decode=True)
 
     async def view(self, form_id: str, bill_id: str, context: OperatorContext) -> Any:
         return await self.raw("view", form_id, {"Id": bill_id}, context)
@@ -191,10 +204,10 @@ class KingdeeWebAPIClient:
                     "v": "1.0",
                 }
                 # A response timeout may follow a committed transition: never resend this write.
-                response = await client.post(self.url("workflow_audit"),
-                    json=envelope, headers={"Cookie": cookie_header})
-                response.raise_for_status()
-                return response.json()
+                response = await client.post(self.url("workflow_audit"), json=envelope,
+                    headers=upstream_request_headers("workflow_audit", {"Cookie": cookie_header},
+                                                     payload, rid=envelope["rid"]))
+                return _record_response(response, decode=True)
 
 
 def raise_business_error(result: Any) -> None:

@@ -31,7 +31,8 @@ Login responses are cached per mapped Kingdee user. The lightweight client sends
 | --- | --- | --- | --- |
 | `MCP_TRANSPORT` | yes | `streamable-http` | Runs the lightweight HTTP gateway. Use `stdio` only for local client tests. |
 | `MCP_HOST` | yes | `127.0.0.1` | Local bind address. Keep localhost-only for security. |
-| `MCP_PORT` | yes | `8199` | Local MCP origin port used by systemd and cloudflared. |
+| `MCP_PORT` | yes | `8199` | Local MCP TCP listener. Forwarded IP headers are ignored here. |
+| `MCP_CLOUDFLARE_SOCKET` | no | set by the packaged systemd unit | Protected Unix socket for the Cloudflare connector. Leave unset for TCP-only deployments. |
 | `MCP_PATH` | yes | `/mcp` | JSON-RPC MCP endpoint path. |
 | `MCP_TOKEN_CONFIG` | yes for HTTP production | `/public/KingdeeMCP/secrets/tokens.json` | JSON file containing SHA-256 token hashes and Kingdee user mapping. |
 | `MCP_AUTH_DISABLED` | no | `false` | Set `true` only for local unauthenticated tests. Never enable in shared production. |
@@ -103,11 +104,49 @@ connection probes are skipped. Each retained event records:
 - normalized permission `role`;
 - `tool_name` for `tools/call`;
 - `duration_ms`, `response_bytes`, `status`, and `http_status`;
-- an incoming safe `X-Request-ID` or a generated `request_id`.
+- a server-generated `request_id`;
+- direct peer IP, or a single valid Cloudflare client IP received on the protected Unix socket;
+- upstream operations and their request IDs, with keyed fingerprints for supported form, bill and workflow identifiers.
 
 The server returns `X-Request-ID` in the HTTP response. Logs never include
 Bearer tokens, Authorization headers, AppSecret, cookies, session ids, tool
 arguments, or full business responses.
+
+The systemd installer provisions a login-disabled `kingdee-mcp` account.
+systemd reads the root-only `.env` (`0600`) before starting that account.
+Only `tokens.json` is readable by its group (`root:kingdee-mcp 0640`); the
+`secrets` directory permits traversal but denies listing (`0710`). Use
+the root token tool for atomic updates that preserve the group. Install or
+restore `.env` and its backups with `0600` from creation, keep archives in
+a root-only directory, and rerun the installer after restoring permissions.
+
+The installer creates a root-only audit key and the service receives it via
+systemd credentials. To match a known identifier, compute HMAC-SHA256 with
+that key over ASCII `form:<value>`, `id:<value>`, `number:<value>`, or
+`workflow-task:<value>`. Keys are stored as hex. Preserve the key across
+deployments for comparison across log rotations. An upstream request ID is
+sent in `X-Request-ID`. Kingdee/IIS must retain that header to join ordinary
+WebAPI requests to its logs. WorkflowAudit also uses the same ID in `rid`.
+An upstream attempt without a recorded HTTP status may have reached Kingdee.
+The gateway does not log upstream response bodies. Logs cap attempts at 16
+per MCP request and indicate when additional attempts were omitted.
+
+For a maintenance rollout, secure a root-only copy of the live unit and the
+connector configuration. Install the candidate unit, start it during the
+approved window, verify the service UID and local health, then recreate the
+connector with the directory mount and switch its Cloudflare ingress origin.
+Verify a read-only tool call through the public route and its audited client
+IP. Roll back the tunnel origin to `http://127.0.0.1:8199` before restoring
+the old connector and unit, then reload systemd and restart the service in
+the same window. Keep `.env` at `0600` throughout. Preserve existing
+access logs and token mappings when rolling back.
+
+Record the deployed revision and the current Cloudflare ingress before an
+upgrade. Run `scripts/install_systemd_service.sh` from the new checkout
+before restarting. For a rollback, restore the previous revision and the
+saved unit and Compose configuration. Run `systemctl daemon-reload` before
+starting the restored unit. Confirm `/healthz`, an authenticated read-only
+query, and the active token count after either transition.
 
 The production systemd unit creates `/var/log/kingdee-mcp`. Rotation and
 age-based deletion are handled by the lightweight process without changing

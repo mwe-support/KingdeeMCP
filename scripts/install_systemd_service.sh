@@ -11,17 +11,39 @@ if [[ $EUID -ne 0 ]]; then
   exit 1
 fi
 
+umask 077
+if [[ -L "$REPO_DIR/.env" || -L "$REPO_DIR/secrets" || -L "$REPO_DIR/secrets/tokens.json" ]]; then
+  echo "error: .env, secrets and tokens.json must not be symlinks" >&2
+  exit 1
+fi
 if [[ ! -f "$REPO_DIR/.env" ]]; then
-  cp "$REPO_DIR/.env.example" "$REPO_DIR/.env"
-  chmod 600 "$REPO_DIR/.env"
+  install -o root -g root -m 0600 "$REPO_DIR/.env.example" "$REPO_DIR/.env"
   echo "created $REPO_DIR/.env; fill it before starting the service"
 fi
+chown root:root "$REPO_DIR/.env"
+chmod 0600 "$REPO_DIR/.env"
 
-mkdir -p "$REPO_DIR/secrets" "$REPO_DIR/logs"
+if ! getent passwd kingdee-mcp >/dev/null; then
+  useradd --system --user-group --no-create-home --shell /usr/sbin/nologin kingdee-mcp
+fi
+install -d -o root -g kingdee-mcp -m 0710 "$REPO_DIR/secrets"
 if [[ ! -f "$REPO_DIR/secrets/tokens.json" ]]; then
   printf '{\n  "tokens": {}\n}\n' > "$REPO_DIR/secrets/tokens.json"
-  chmod 600 "$REPO_DIR/secrets/tokens.json"
 fi
+chown root:kingdee-mcp "$REPO_DIR/secrets/tokens.json"
+chmod 0640 "$REPO_DIR/secrets/tokens.json"
+find "$REPO_DIR" -maxdepth 1 -type f -name '.env.*' ! -name '.env.example' \
+  -exec chown root:root {} + -exec chmod 0600 {} +
+find "$REPO_DIR/secrets" -maxdepth 1 -type f ! -name tokens.json \
+  -exec chown root:root {} + -exec chmod 0600 {} +
+
+install -d -o root -g root -m 0700 /etc/kingdee-mcp
+if [[ ! -f /etc/kingdee-mcp/audit-key ]]; then
+  python3 -c 'import secrets; print(secrets.token_hex(32))' > /etc/kingdee-mcp/audit-key
+fi
+chown root:root /etc/kingdee-mcp/audit-key
+chmod 0600 /etc/kingdee-mcp/audit-key
+install -d -o kingdee-mcp -g kingdee-mcp -m 0700 /var/lib/kingdee-mcp-origin
 
 install -m 0644 "$UNIT_SRC" "$UNIT_DST"
 systemctl daemon-reload

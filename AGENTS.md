@@ -26,8 +26,8 @@ Current MCP transport:
 - Production HTTP uses the lightweight dispatcher in `mcp_lite.py` with
   `ThreadingHTTPServer`, ordinary JSON-RPC responses, and explicit
   `Content-Length`.
-- Production HTTP must stay bound to `127.0.0.1`; external access should go
-  through Cloudflare Tunnel/Access.
+- Keep the production TCP listener on `127.0.0.1`. For Cloudflare ingress
+  and origin changes, follow [deploy/cloudflared/README.md](deploy/cloudflared/README.md).
 - Local stdio uses the same lightweight dispatcher and MCP content-length
   framing.
 
@@ -68,8 +68,9 @@ Important runtime details:
   `http_status`, and `request_id`.
 - Never log Authorization headers, Bearer tokens, AppSecret, cookies, session
   ids, tool arguments, or full business payloads.
-- Accept a safe client `X-Request-ID` or generate one, return it in the HTTP
-  response, and use the same value in the access log.
+- Generate `X-Request-ID` on the server and use it in the response and audit
+  log. For service permissions, IP attribution and pseudonymized business
+  references, follow [docs/configuration.md](docs/configuration.md).
 - Access logs rotate daily in UTC. `MCP_ACCESS_LOG_RETENTION_DAYS` must remain
   between 1 and 30; production uses 30 days.
 

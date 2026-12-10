@@ -27,7 +27,7 @@ KingdeeMCP 当前生产实现是一个轻量 MCP Gateway，用于让 MCP 客户�
 ```text
 MCP Client
   -> Cloudflare Access/Tunnel, optional but recommended for remote access
-  -> local origin http://127.0.0.1:8199/mcp
+  -> protected Unix socket (local health checks use 127.0.0.1:8199)
   -> lightweight JSON-RPC dispatcher
   -> Bearer token hash mapping
   -> per-Kingdee-user session cache
@@ -70,8 +70,7 @@ pip install -e .
 
 ```bash
 cd /public/KingdeeMCP
-cp .env.example .env
-chmod 600 .env
+install -m 0600 .env.example .env
 ```
 
 完整环境变量说明见 [docs/configuration.md](docs/configuration.md)。当前 `.env.example` 中每个变量上方都有注释。
@@ -122,7 +121,7 @@ MCP_ACCESS_LOG_RETENTION_DAYS=30
 | `KINGDEE_SESSION_TTL_SECONDS` | `1200` | 否 | 每个金蝶用户登录会话的主动刷新时间。超过该时间后，下次调用前会重新登录；设为 `0` 可关闭 TTL，不建议生产关闭。 |
 | `MCP_TRANSPORT` | `streamable-http` | 是 | 启动 lightweight HTTP 网关。`stdio` 仅用于本地测试。 |
 | `MCP_HOST` | `127.0.0.1` | 是 | MCP origin 监听地址。出于安全考虑必须只监听本机。 |
-| `MCP_PORT` | `8199` | 是 | MCP origin 本地端口。Cloudflared 连接这个端口。 |
+| `MCP_PORT` | `8199` | 是 | 本机 HTTP 端口。TCP 来源仅按实际对端记录。 |
 | `MCP_PATH` | `/mcp` | 是 | MCP JSON-RPC HTTP 路径。 |
 | `MCP_TOKEN_CONFIG` | `/public/KingdeeMCP/secrets/tokens.json` | 是 | Bearer token hash 映射文件路径。 |
 | `MCP_AUTH_DISABLED` | `false` | 是 | 只允许本地测试设为 `true`，生产必须为 `false`。 |
@@ -247,7 +246,7 @@ curl -sS http://127.0.0.1:8199/healthz
 Cloudflared 只负责把外部域名安全转发到本地 origin：
 
 ```text
-http://127.0.0.1:8199/mcp
+unix:/run/kingdee-mcp-origin/http.sock
 ```
 
 Docker Compose 说明见 [deploy/cloudflared/README.md](deploy/cloudflared/README.md)。Cloudflare Access 推荐保持一个 Service Auth 策略，客户端必需传：
@@ -449,10 +448,10 @@ kingdee_smoke_test(run_query=false)
 成功的健康检查、初始化、`ping`、`tools/list` 和 GET 连接探测不会记录，
 避免无业务价值的高频传输日志。
 
-每行是一个 UTF-8 JSON 对象，包含 MCP 用户、金蝶用户、角色、工具名、
-耗时、响应字节数、状态、HTTP 状态和 request ID。响应头会返回相同的
-`X-Request-ID`，可用于关联客户端报错。日志不会记录 Bearer Token、
-AppSecret、Cookie、工具参数或完整业务响应。
+每行记录身份、工具、来源、耗时、响应大小和结果。响应头的 `X-Request-ID`
+由网关生成，可关联日志和上游尝试。TCP 记录实际连接地址，受保护的 Unix
+socket 才采信 Cloudflare 的单个有效客户端 IP。表单、单据和待办标识用带密钥的
+指纹记录。日志不保留凭证、意见、查询过滤条件或完整业务报文。
 
 日志按 UTC 每日轮转，并强制最多保留 30 天。查看失败调用：
 

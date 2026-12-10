@@ -1,7 +1,7 @@
 # Cloudflared Docker Compose deployment
 
 This deployment runs the `kingdee-mcp` Cloudflare Tunnel connector as a Docker Compose service with the official Cloudflare image via the same registry mirror style used by the Lingxing deployment.
-The MCP origin service still listens only on `127.0.0.1:8199`; the connector uses host networking so it can reach that local-only origin without publishing the MCP port.
+The MCP service retains `127.0.0.1:8199` for local checks. The connector uses the bind-mounted Unix socket for trusted client IP attribution. Install the packaged systemd unit and wait for the socket before switching the ingress. Keep the existing Cloudflare Access policy and MCP Bearer authentication.
 
 ## Tunnel token
 
@@ -50,7 +50,7 @@ Keep the remote tunnel ingress minimal:
 ```yaml
 ingress:
   - hostname: kingdee.nakroyn8n.top
-    service: http://127.0.0.1:8199
+    service: unix:/run/kingdee-mcp-origin/http.sock
   - service: http_status:404
 warp-routing:
   enabled: false
@@ -84,11 +84,11 @@ For browser or WebView MCP clients, enable `options_preflight_bypass` on the Clo
 The compose file uses:
 
 ```yaml
-image: docker.m.daocloud.io/cloudflare/cloudflared:2026.5.2
+image: docker.m.daocloud.io/cloudflare/cloudflared:2026.7.3
 ```
 
 This is a registry mirror for the official `cloudflare/cloudflared` image and avoids Docker Hub timeout on the current server.
-If Docker Hub is stable in another environment, the image field can be changed to `cloudflare/cloudflared:2026.5.2`.
+If Docker Hub is stable in another environment, the image field can be changed to `cloudflare/cloudflared:2026.7.3`.
 ## Protocol
 
 This deployment pins `cloudflared` to `--protocol http2` for better stability when clients connect through unstable cross-border networks. HTTP/2 uses TCP/TLS and is preferred here over default QUIC/UDP for WorkBuddy batch MCP calls.

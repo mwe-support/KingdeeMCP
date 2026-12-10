@@ -92,14 +92,22 @@ def load_token_config(path: Path) -> dict:
 def save_token_config(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     mode = stat.S_IRUSR | stat.S_IWUSR
+    group = None
+    if os.name == "posix" and os.geteuid() == 0 and path.exists():
+        previous = path.stat()
+        # Retain the dedicated service group's read access across atomic replacement.
+        if previous.st_uid == 0 and stat.S_IMODE(previous.st_mode) == 0o640:
+            group = previous.st_gid
+            mode = 0o640
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            if group is not None:
+                os.fchown(handle.fileno(), 0, group)
         os.chmod(tmp_path, mode)
         os.replace(tmp_path, path)
-        os.chmod(path, mode)
     except Exception:
         try:
             tmp_path.unlink()
