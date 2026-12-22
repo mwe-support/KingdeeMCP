@@ -1,5 +1,7 @@
 # Lightweight HTTP and Multi-User Auth Design
 
+> Legacy Bearer reference. For OAuth deployments, see [deployment.md](deployment.md) and [oauth-gateway.md](oauth-gateway.md).
+
 Status: implemented for first lightweight production version.
 
 This document describes the current lightweight Streamable HTTP-compatible JSON-RPC plan. Production uses `mcp_lite.py`, not Starlette, uvicorn, SSE, or MCP session headers.

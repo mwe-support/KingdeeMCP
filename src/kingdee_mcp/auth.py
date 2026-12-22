@@ -3,7 +3,11 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .oauth_clients import GrantGuard
 from pathlib import Path
 
 
@@ -13,6 +17,14 @@ class OperatorContext:
     kingdee_username: str
     allowed_tools: frozenset[str]
     enabled: bool = True
+    expected_user_id: int = 0
+    center_id: str = ""
+    binding_version: int = 0
+    grant: GrantGuard | None = field(default=None, compare=False, repr=False)
+
+    def check_grant(self):
+        if self.grant:
+            self.grant.check(self)
 
 
 @dataclass(frozen=True)

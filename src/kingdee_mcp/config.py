@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 
@@ -13,10 +13,12 @@ class ServiceConfig:
     server_url: str
     acct_id: str
     app_id: str
-    app_secret: str
+    app_secret: str = field(repr=False)
     lcid: int
     default_username: str = ""
     session_ttl_seconds: float = 1200.0
+    center_id: str = ""
+    credential_version: int = 1
 
 
 @dataclass(frozen=True)

@@ -1,0 +1,32 @@
+{
+  "default_center": "production",
+  "centers": {
+    "production": {
+      "name": "正式中心",
+      "environment": "production",
+      "enabled": true,
+      "access_ceiling": "write",
+      "self_binding": true,
+      "credential_version": 1,
+      "max_concurrent": 2
+    },
+    "history": {
+      "name": "历史生产账套",
+      "environment": "historical",
+      "enabled": false,
+      "access_ceiling": "read",
+      "self_binding": true,
+      "credential_version": 1,
+      "max_concurrent": 1
+    },
+    "sandbox": {
+      "name": "测试中心",
+      "environment": "test",
+      "enabled": false,
+      "access_ceiling": "read",
+      "self_binding": false,
+      "credential_version": 1,
+      "max_concurrent": 1
+    }
+  }
+}

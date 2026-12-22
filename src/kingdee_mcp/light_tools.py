@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
-from .auth import OperatorContext
+from .auth import AuthError, OperatorContext
 from .kingdee_client import KingdeeWebAPIClient, metadata_summary, rows, simplify_view_result
 from .workflow import READ_TOOL_NAMES as WORKFLOW_READ_TOOL_NAMES, WorkflowService
 
@@ -144,6 +144,8 @@ def build_core_read_tools(client: KingdeeWebAPIClient) -> dict[str, ToolDefiniti
         }
         try:
             result["metadata"] = metadata_summary(await client.metadata(form_id, context))
+        except AuthError:
+            raise
         except Exception as exc:
             result["metadata"] = {"available": False, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
         return result
@@ -163,6 +165,8 @@ def build_core_read_tools(client: KingdeeWebAPIClient) -> dict[str, ToolDefiniti
         for form_id in form_ids:
             try:
                 data = rows(await client.post("query", client.query_payload(form_id, "FID,FBillNo,FDate,FDocumentStatus", status_filter, "FDate DESC", 0, args["limit"]), context))
+            except AuthError:
+                raise
             except Exception:
                 continue
             if data:
@@ -1017,6 +1021,8 @@ def _make_ids_handler(client: KingdeeWebAPIClient, ep_key: str, default_form_id:
                     succeeded.append(bill_id)
                 else:
                     failed.append({"id": bill_id, "status": status})
+            except AuthError:
+                raise
             except Exception as exc:
                 failed.append({"id": bill_id, "error": f"{type(exc).__name__}: {exc}"[:300]})
         return {

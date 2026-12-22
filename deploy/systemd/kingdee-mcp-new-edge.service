@@ -1,0 +1,20 @@
+[Unit]
+Description=Kingdee new MCP private WireGuard relay
+After=docker.service kingdee-mcp-new.service
+Requires=docker.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/bin/sh -ec 'pid=$$(docker inspect -f "{{.State.Pid}}" vpn-relay); test "$$pid" -gt 1; exec nsenter -t "$$pid" -n setpriv --reuid=kingdee-mcp-new --regid=kingdee-mcp-new --clear-groups --no-new-privs systemd-socket-activate -l 192.0.2.10:18299 /lib/systemd/systemd-socket-proxyd /run/kingdee-mcp-new/edge.sock'
+Restart=always
+RestartSec=10
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
+TasksMax=12
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

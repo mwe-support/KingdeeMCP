@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+cd /public/KingdeeMCP-New/app
+export MCP_SITE_CONFIG=/etc/kingdee-mcp-new/site.json
+exec /public/KingdeeMCP-New/.venv/bin/python -I -c 'import sys; sys.path.insert(0, "/public/KingdeeMCP-New/app/src"); from kingdee_mcp.center_admin import main; main()' "$@"

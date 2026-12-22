@@ -1,0 +1,45 @@
+[Unit]
+Description=KingdeeMCP New - isolated K3Cloud gateway
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/public/KingdeeMCP-New
+
+[Service]
+Type=simple
+User=kingdee-mcp-new
+Group=kingdee-mcp-new
+WorkingDirectory=/public/KingdeeMCP-New/app
+Environment=PYTHONPATH=/public/KingdeeMCP-New/app/src
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=MCP_CENTER_CONFIG=/etc/kingdee-mcp-new/centers.json
+LoadCredential=production.env:/etc/kingdee-mcp-new/centers/production.env
+Environment=MCP_TRANSPORT=streamable-http MCP_HOST=127.0.0.1 MCP_PORT=18299 MCP_PATH=/mcp
+Environment=MCP_AUTH_DISABLED=false MCP_TOKEN_CONFIG=/etc/kingdee-mcp-new/tokens.json
+Environment=MCP_ACCESS_LOG_PATH=/var/log/kingdee-mcp-new/access.jsonl MCP_ACCESS_LOG_RETENTION_DAYS=30
+Environment=MCP_MAX_CONCURRENT_TOOLS=3 MCP_MAX_CONCURRENT_KINGDEE_REQUESTS=2 MCP_HTTP_REQUEST_QUEUE_SIZE=32
+Environment=MCP_TOOL_QUEUE_TIMEOUT_SECONDS=3 MCP_TOOL_CALL_TIMEOUT_SECONDS=45
+UnsetEnvironment=MCP_CLOUDFLARE_SOCKET KINGDEE_USERNAME
+LoadCredential=audit-key:/etc/kingdee-mcp-new/audit-key
+LogsDirectory=kingdee-mcp-new
+LogsDirectoryMode=0750
+ExecStart=/public/KingdeeMCP-New/.venv/bin/python -m kingdee_mcp.main
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryHigh=192M
+MemoryMax=256M
+TasksMax=64
+LimitNOFILE=1024
+OOMPolicy=stop
+
+[Install]
+WantedBy=multi-user.target

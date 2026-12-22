@@ -13,7 +13,7 @@ __pycache__/
 
 # Virtual environments
 venv/
-.venv/
+.venv
 ENV/
 
 # IDE
@@ -28,6 +28,31 @@ ENV/
 !.env.example
 .mcp.json
 secrets/
+*.env
+*.sqlite
+*.sqlite3
+*.sqlite*
+*.db
+*.db-*
+*.pem
+*.key
+*.pfx
+*.p12
+*.dpapi
+*.jsonl
+*.bak
+*.bak.*
+*.log.*
+site.json
+centers.json
+tokens.json
+bindings.json
+audit-key
+credentials/
+backups/
+*.bundle
+deploy/systemd/*.local.conf
+deploy/systemd/sandbox.conf
 
 # OS
 .DS_Store

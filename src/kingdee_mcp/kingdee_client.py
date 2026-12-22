@@ -64,8 +64,10 @@ def _record_response(response: httpx.Response, *, decode: bool = False) -> Any:
 class KingdeeWebAPIClient:
     """Small Kingdee WebAPI client shared by the lightweight MCP tools."""
 
-    def __init__(self, config: ServiceConfig, *, max_concurrent_requests: int = 4, timeout: float = 30.0) -> None:
+    def __init__(self, config: ServiceConfig, *, max_concurrent_requests: int = 4, timeout: float = 30.0,
+                 budget=None, check=None) -> None:
         self.config = config
+        self.budget, self.check = budget, check
         self.timeout = timeout
         self._max_concurrent_requests = max(1, int(max_concurrent_requests))
         self._session_manager = KingdeeSessionManager(config, lambda: self.url("login"))
@@ -74,25 +76,61 @@ class KingdeeWebAPIClient:
     def url(self, ep_key: str) -> str:
         return self.config.server_url.rstrip("/") + "/" + _EP[ep_key]
 
-    def _semaphore(self) -> asyncio.Semaphore:
+    def _semaphore(self):
+        if self.budget:
+            return self.budget.slot(self.config.center_id)
         if self._request_semaphore is None:
             self._request_semaphore = asyncio.Semaphore(self._max_concurrent_requests)
         return self._request_semaphore
 
     async def ensure_session(self, context: OperatorContext) -> str:
+        if self.budget:
+            async with self._semaphore():
+                self.check(context)
+                return (await self._session_manager.verified_entry(context)).session_id
+        if context.expected_user_id:
+            await self.current_user_id(context)
         return await self._session_manager.get_session(context.kingdee_username)
 
     async def current_user_id(self, context: OperatorContext) -> int:
-        return await self._session_manager.get_user_id(context.kingdee_username)
+        if self.budget:
+            async with self._semaphore():
+                self.check(context)
+                return (await self._session_manager.verified_entry(context)).user_id
+        uid = await self._session_manager.get_user_id(context.kingdee_username)
+        if context.expected_user_id and context.expected_user_id != uid:
+            raise PermissionError("ERP identity has changed; rebind required")
+        return uid
 
     async def refresh_session(self, context: OperatorContext) -> str:
+        if self.budget:
+            async with self._semaphore():
+                self.check(context)
+                entry = await self._session_manager.verified_entry(context)
+                return (await self._session_manager.verified_entry(context, entry.cookie_header)).session_id
         return await self._session_manager.refresh_session(context.kingdee_username)
 
     async def cookie_header(self, context: OperatorContext) -> str:
-        return await self._session_manager.get_cookie_header(context.kingdee_username)
+        if self.budget:
+            self.check(context)
+            entry = await self._session_manager.verified_entry(context)
+            self.check(context)
+            return entry.cookie_header
+        cookie = await self._session_manager.get_cookie_header(context.kingdee_username)
+        if context.expected_user_id:
+            await self.current_user_id(context)
+        return cookie
 
-    async def refresh_cookie_header(self, context: OperatorContext) -> str:
-        return await self._session_manager.refresh_cookie_header(context.kingdee_username)
+    async def refresh_cookie_header(self, context: OperatorContext, expired_cookie=None) -> str:
+        if self.budget:
+            self.check(context)
+            entry = await self._session_manager.verified_entry(context, expired_cookie)
+            self.check(context)
+            return entry.cookie_header
+        cookie = await self._session_manager.refresh_cookie_header(context.kingdee_username)
+        if context.expected_user_id:
+            await self.current_user_id(context)
+        return cookie
 
     @staticmethod
     def is_session_expired_response(resp: httpx.Response) -> bool:
@@ -136,20 +174,25 @@ class KingdeeWebAPIClient:
                 transport=httpx.AsyncHTTPTransport(http1=True),
             ) as client:
                 cookie_header = await self.cookie_header(context)
+                context.check_grant()
                 resp = await client.post(
                     self.url(ep_key),
                     data={"data": json.dumps(request_data, ensure_ascii=False)},
                     headers=upstream_request_headers(ep_key, {"Cookie": cookie_header}, request_data),
                 )
-                if self.is_session_expired_response(resp):
+                if self.is_session_expired_response(resp) and ep_key not in {"save", "submit", "audit", "unaudit", "delete", "push", "workflow_audit"}:
                     _record_response(resp)
-                    cookie_header = await self.refresh_cookie_header(context)
+                    cookie_header = await self.refresh_cookie_header(context, cookie_header)
+                    context.check_grant()
                     resp = await client.post(
                         self.url(ep_key),
                         data={"data": json.dumps(request_data, ensure_ascii=False)},
                         headers=upstream_request_headers(ep_key, {"Cookie": cookie_header}, request_data),
                     )
-                return _record_response(resp, decode=True)
+                result = _record_response(resp, decode=True)
+                if self.budget:
+                    self.check(context)
+                return result
 
     async def raw(self, ep_key: str, form_id: str, data_obj: dict[str, Any], context: OperatorContext) -> Any:
         body = json.dumps({"formid": form_id, "data": json.dumps(data_obj, ensure_ascii=False)}, ensure_ascii=False)
@@ -160,6 +203,7 @@ class KingdeeWebAPIClient:
                 transport=httpx.AsyncHTTPTransport(http1=True),
             ) as client:
                 cookie_header = await self.cookie_header(context)
+                context.check_grant()
                 resp = await client.post(
                     self.url(ep_key),
                     content=body.encode("utf-8"),
@@ -168,9 +212,10 @@ class KingdeeWebAPIClient:
                         "Cookie": cookie_header,
                     }, data_obj, form_id=form_id),
                 )
-                if self.is_session_expired_response(resp):
+                if self.is_session_expired_response(resp) and ep_key in {"view", "metadata", "query"}:
                     _record_response(resp)
-                    cookie_header = await self.refresh_cookie_header(context)
+                    cookie_header = await self.refresh_cookie_header(context, cookie_header)
+                    context.check_grant()
                     resp = await client.post(
                         self.url(ep_key),
                         content=body.encode("utf-8"),
@@ -179,7 +224,10 @@ class KingdeeWebAPIClient:
                             "Cookie": cookie_header,
                         }, data_obj, form_id=form_id),
                     )
-                return _record_response(resp, decode=True)
+                result = _record_response(resp, decode=True)
+                if self.budget:
+                    self.check(context)
+                return result
 
     async def view(self, form_id: str, bill_id: str, context: OperatorContext) -> Any:
         return await self.raw("view", form_id, {"Id": bill_id}, context)
@@ -204,10 +252,14 @@ class KingdeeWebAPIClient:
                     "v": "1.0",
                 }
                 # A response timeout may follow a committed transition: never resend this write.
+                context.check_grant()
                 response = await client.post(self.url("workflow_audit"), json=envelope,
                     headers=upstream_request_headers("workflow_audit", {"Cookie": cookie_header},
                                                      payload, rid=envelope["rid"]))
-                return _record_response(response, decode=True)
+                result = _record_response(response, decode=True)
+                if self.budget:
+                    self.check(context)
+                return result
 
 
 def raise_business_error(result: Any) -> None:

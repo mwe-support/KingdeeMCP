@@ -2,7 +2,8 @@
 
 The lightweight gateway uses the official Kingdee `DynamicFormService.WorkflowAudit`
 endpoint, not traditional `Audit` or `UnAudit`.
-The existing Bearer mapping and LoginByAppSecret cookies remain in use.
+OAuth resolves the employee's binding for the selected center. The legacy
+single-center mode uses a Bearer mapping. Both use LoginByAppSecret cookies.
 
 ## Tools
 

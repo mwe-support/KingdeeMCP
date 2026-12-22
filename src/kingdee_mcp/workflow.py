@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx
 
-from .auth import OperatorContext
+from .auth import AuthError, OperatorContext
 from .kingdee_client import KingdeeWebAPIClient, rows, raise_business_error
 
 
@@ -203,6 +203,8 @@ class WorkflowService:
                 try:
                     after = (await self.task_detail({"task_id": task_id}, context))["task"]
                     verification_error = None
+                except AuthError:
+                    raise
                 except Exception as exc:
                     verification_error = type(exc).__name__
                     continue

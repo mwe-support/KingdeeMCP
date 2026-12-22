@@ -1,5 +1,7 @@
 # Structured Access Logging
 
+> Legacy Bearer reference. For OAuth deployments, see [deployment.md](deployment.md) and [oauth-gateway.md](oauth-gateway.md).
+
 KingdeeMCP writes one UTF-8 JSON object for every tool call and every failed or
 disconnected HTTP/MCP request. Successful health checks, initialization,
 `ping`, `tools/list`, and GET connection probes are excluded to avoid

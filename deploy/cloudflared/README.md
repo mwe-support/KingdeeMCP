@@ -49,7 +49,7 @@ Keep the remote tunnel ingress minimal:
 
 ```yaml
 ingress:
-  - hostname: kingdee.nakroyn8n.top
+  - hostname: erp.example.com
     service: unix:/run/kingdee-mcp-origin/http.sock
   - service: http_status:404
 warp-routing:

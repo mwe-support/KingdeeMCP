@@ -1,6 +1,6 @@
-# KingdeeMCP Lightweight Configuration
+# Legacy Bearer configuration
 
-This document is the source of truth for the current lightweight production entrypoint.
+> Only for the legacy single-center Bearer service. For the default OAuth deployment, follow [deployment.md](deployment.md) and [oauth-gateway.md](oauth-gateway.md).
 The production command is `kingdee-mcp`, which imports `kingdee_mcp.main:main` and runs the lightweight dispatcher in `mcp_lite.py`.
 
 ## Security Defaults

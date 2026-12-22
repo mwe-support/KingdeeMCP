@@ -1,0 +1,6 @@
+{
+  "origin": "https://erp.example.com",
+  "issuer": "https://sso.example.com",
+  "organization": "example-org",
+  "sandbox_accounts": []
+}

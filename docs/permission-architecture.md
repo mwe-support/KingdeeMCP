@@ -1,5 +1,7 @@
 # Permission Architecture
 
+> Legacy Bearer reference. For OAuth deployments, see [deployment.md](deployment.md) and [oauth-gateway.md](oauth-gateway.md).
+
 The current production identity model is Bearer Token -> Kingdee user mapping.
 
 ## Principles
