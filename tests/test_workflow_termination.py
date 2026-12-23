@@ -36,6 +36,11 @@ class ERP:
     status = "B"
     state = "2"
     grid_reads = 0
+    isolated = 0
+    autosave = (False, False)
+    saved_filter = "unrelated-private"
+    scheme_updates = 0
+    personal = False
     confirm = 0
     clicks = 0
     calls = 0
@@ -85,16 +90,40 @@ class ERP:
             if q["servicename"] == ["FormMetaDataService"]:
                 return {"items": [dict(id="tbAbort", text="仅终止" if f == "label" else "终止且反审核")]}
             self.grid_reads += 1
-            offset = json.loads(q["paramdata"][0])[1]
-            if f == "pages" and not offset:
-                return dict(startrow=0, rows=[[str(i), "other", "运行中", i] for i in range(1, 251)])
+            assert json.loads(q["paramdata"][0]) == ["FLIST", 0, 2, None]
+            assert q["pageid"] == ["isolated-page"]
+            if f == "invisible":
+                return {"rows": []}
             pid = "wrong" if self.grid_reads > 1 and f == "shift" else "inst"
-            return dict(startrow=offset, selRows="1" if f == "preselected" else "",
-                        rows=[[pid, CODE, "运行中", str(offset+1)]])
+            row = [pid, CODE, "运行中", "1"]
+            return dict(startrow=0, selRows="1" if f == "preselected" else "",
+                        rowcount=2 if f == "multiple" else 1,
+                        rows=[row, row] if f == "multiple" else [row])
         assert method == "Call"
         svc, key, event, args = p
         if event == "GetDynamicFormConfig":
-            return page("WF_ProcManager")
+            if key == "WF_ProcManager":
+                assert args == [{"formID": key, "FNumber": CODE}]
+                return page(key)
+            assert key == "WF_ProcInstBill"
+            assert args == [{"formID": key, "formType": "list", "parentPageId": "WF_ProcInstFrame-page",
+                             "isUseDefaultScheme": "true", "filterschemeid": "defaultSchemeID",
+                             "FNumber": CODE}]
+            self.isolated += 1
+            child = page(key, "wrong-frame" if f == "other_frame" else args[0]["parentPageId"])
+            if f != "same_page":
+                child["pageId"] = "isolated-page"
+            if f == "other_layout":
+                child["layoutID"] = "changed"
+            if f == "other_db":
+                child["dbid"] = "wrong"
+            return child
+        if event in ("ToolBarItemClick", "FilterSchemeChanged", "FilterSchemeChangedExt") or (
+                event == "MainBarItemClick" and args[0] != "tbAbort" and args[0] != "tbOK"):
+            self.scheme_updates += 1
+            if any(self.autosave):
+                self.saved_filter = "overwritten"
+            pytest.fail("Unexpected filter, settings or save action")
         if event == "LoadData":
             if key == "WF_DispositionInput-page":
                 return []
@@ -106,16 +135,27 @@ class ERP:
             url = "Service.aspx?servicename=ListService&methodname=GetEntryData&pageid=" + key + "&paramtype=json"
             if f == "url":
                 url += "&methodname=Other"
-            return [action("UpdateMainMenuStates", dict(key="tbAbort", visible=True, disabled=f == "hidden")),
+            isolated = key == "isolated-page"
+            personal = (not isolated and self.personal) or (isolated and f == "personal_scheme")
+            value = self.saved_filter if personal or f == "stale_filter" else ""
+            panel = dict(key="FQKFILTERPANEL",
+                         SchemeList=[dict(Name="默认方案（个人）" if personal else "默认方案", Selected=True)],
+                         FilterRows=[dict(FieldName="FNumber", Compare="100" if f == "null_filter" else "17",
+                                          Value=value, Left="", Right="", Logic=0)])
+            disabled = (not isolated and f == "hidden") or (isolated and f == "revoked_button")
+            return [action("UpdateControlStates", panel),
+                    action("UpdateMainMenuStates", dict(key="tbAbort", visible=True, disabled=disabled)),
                     action("InvokeControlMethod", dict(key="FLIST", methodname="CreateDyanmicList", args=[grid, url]))]
         if event == "MainBarItemClick" and args[0] == "tbAbort":
+            assert key == "isolated-page"
             self.clicks += 1
             assert args[1][0] == {"_GetMessage_": False}
-            assert args[1][1]["FLIST"]["selRows"] == ("251" if f == "pages" else "1")
+            assert args[1][1]["FLIST"]["selRows"] == "1"
             count = 2 if f == "two" else 1
             prompt = f"终止操作仅针对运行中、挂起、暂停状态的流程实例有效，终止后将无法恢复到之前状态！请确认是否继续对所选的 {count} 条流程实例进行终止？"
             return [action("showConfirm", dict(option=1, msg=prompt, id="dialog"))]
         if event == "AfterConfirm":
+            assert key == "isolated-page"
             self.confirm += 1
             assert args == ["dialog", 1] and self.confirm == 1
             if f == "opinion":
@@ -160,10 +200,11 @@ def test_catalog(erp):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fault", ["pages", "opinion", ""])
+@pytest.mark.parametrize("fault", ["personal", "opinion", ""])
 async def test_combined(erp, fault):
     erp.fault = fault
-    key, value = {"pages": ("instance_id", "inst"), "opinion": ("instance_code", CODE),
+    erp.personal = fault == "personal"
+    key, value = {"personal": ("instance_id", "inst"), "opinion": ("instance_code", CODE),
                   "": ("bill_id", "75")}[fault]
     audit = UpstreamAudit("trace", b"a"*32)
     token = current_upstream_audit.set(audit)
@@ -177,6 +218,36 @@ async def test_combined(erp, fault):
     assert audit.events[0]["action"] == "workflow_terminate_unaudit"
     assert audit.events[0]["bill_refs"]["id"] == [audit.fingerprint("id", "75")]
     assert "private" not in str(audit.events) + str(result)
+    assert erp.isolated == 1 and not erp.scheme_updates
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("autosave", [(True, False), (False, True), (True, True), (False, False)])
+@pytest.mark.parametrize("dry_run", [False, True])
+async def test_personal_scheme_untouched(erp, autosave, dry_run):
+    erp.personal = True
+    erp.autosave = autosave
+    result = await erp.run({**ARGS, "instance_code": CODE, "dry_run": dry_run}, CTX)
+    assert result["outcome"] == ("preflight" if dry_run else "terminated")
+    assert result["instance_id"] == "inst" and erp.grid_reads == 2
+    assert erp.clicks == erp.confirm == int(not dry_run)
+    assert erp.isolated == 1 and not erp.scheme_updates
+    assert erp.saved_filter == "unrelated-private" and erp.autosave == autosave
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["other_db", "same_page", "other_layout", "other_frame",
+                                   "personal_scheme", "null_filter", "stale_filter",
+                                   "revoked_button", "multiple", "invisible"])
+async def test_filter_fail_closed(erp, fault):
+    erp.personal = True
+    erp.fault = fault
+    result = await erp.run(ARGS, CTX)
+    assert result["outcome"] == "not_executed" and not erp.clicks and not erp.confirm
+    assert "private" not in str(result) and "5000" not in str(result)
+    assert not erp.scheme_updates
+    if fault == "invisible":
+        assert "未返回目标实例" in result["error"]["message"]
 
 
 @pytest.mark.asyncio

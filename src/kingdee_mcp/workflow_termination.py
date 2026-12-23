@@ -185,8 +185,9 @@ class ProcessManager:
 
     async def page(self, page, form, parent=None):
         is_list = form == _PROC
+        service = "ListService" if is_list else "service500"
         require(page["formid"] == form and page["pageId"] and page["dbid"] == self.client.config.acct_id
-                and page["serviceName"] == ("ListService" if is_list else "service500")
+                and page["serviceName"] == service
                 and (not parent or page["parentPageId"] == parent["pageId"]), "页面关系或数据中心不匹配")
         url = page["loadUrl"]
         q = service_url(url, "FormMetaDataService", "GetListMetadata" if is_list else "GetFormMetaData", form)
@@ -200,21 +201,43 @@ class ProcessManager:
                         for d in dictionaries(meta)), "未确认原生终止且反审核按钮")
         actions = await self.call(page, "LoadData", [])
         if is_list:
-            btn = one([p for p in params(actions, "UpdateMainMenuStates") if p.get("key") == "tbAbort"],
-                      "未找到原生按钮状态")
-            require(btn.get("visible") is True and btn.get("disabled") is False, "金蝶按钮不可用")
+            self.require_abort(actions)
         return actions
+
+    @staticmethod
+    def require_abort(actions):
+        btn = one([p for p in params(actions, "UpdateMainMenuStates") if p.get("key") == "tbAbort"],
+                  "未找到原生按钮状态")
+        require(btn.get("visible") is True and btn.get("disabled") is False, "金蝶按钮不可用")
 
     async def open_grid(self):
         root = "WF_ProcManager"
+        manager = await self.post(_DYNAMIC + "Call", {"parameters": [
+            "FormMetaDataService", root, "GetDynamicFormConfig",
+            [{"formID": root, "FNumber": self.target.instance}]]})
+        actions = await self.page(manager, root)
+        frame = child_form(actions, "WF_ProcInstFrame")
+        actions = await self.page(frame, "WF_ProcInstFrame", manager)
+
+        # Keep the original manager's authorization checks, but never post or select
+        # rows on its personalized grid. Even btnSearch can persist a user's filter.
+        original = child_form(actions, _PROC)
+        await self.page(original, _PROC, frame)
+        options = {"formID": _PROC, "formType": "list", "parentPageId": frame["pageId"],
+                   "isUseDefaultScheme": "true", "filterschemeid": "defaultSchemeID",
+                   "FNumber": self.target.instance}
         page = await self.post(_DYNAMIC + "Call", {"parameters": [
-            "FormMetaDataService", root, "GetDynamicFormConfig", [{"formID": root}]]})
-        actions = await self.page(page, root)
-        for form in ("WF_ProcInstFrame", _PROC):
-            child = one([p for p in params(actions, "showDynamicForm") if p.get("formid") == form],
-                        "未找到唯一流程管理子页面")
-            actions = await self.page(child, form, page)
-            page = child
+            "FormMetaDataService", _PROC, "GetDynamicFormConfig", [options]]})
+        require(isinstance(page, dict) and page.get("pageId") not in
+                (manager["pageId"], frame["pageId"], original["pageId"])
+                and page.get("layoutID") == original.get("layoutID"), "无法建立独立的流程列表")
+        actions = await self.page(page, _PROC, frame)
+        panel = quick_panel(actions)
+        scheme = one([s for s in panel["SchemeList"] if s.get("Selected") is True],
+                     "无法确认独立列表的默认方案")
+        require(scheme.get("Name") == "默认方案" and
+                all(r.get("Value") in (None, "") and str(r.get("Compare")) not in ("100", "52")
+                    for r in panel["FilterRows"]), "流程列表仍有个人筛选，未操作用户方案")
         grid, url = one([p["args"][:2] for p in params(actions, "InvokeControlMethod")
                          if p.get("key") == "FLIST" and p.get("methodname") == "CreateDyanmicList"],
                         "流程列表无法初始化")
@@ -223,36 +246,28 @@ class ProcessManager:
         columns = [col.get("dataIndex", "").upper() for col in grid["columns"]]
         return page, url, columns
 
-    async def selected(self, url, columns, offset):
-        payload = json.dumps(["FLIST", offset, 250, None], separators=(",", ":"))
+    async def verify_row(self, url, columns):
+        # Ask for two rows so a non-unique match cannot be mistaken for a single target.
+        payload = json.dumps(["FLIST", 0, 2, None], separators=(",", ":"))
         data = await self.post(_DYNAMIC + "CallByUrl", {"parameters": [url + "&paramdata=" + payload]})
         rows = data["rows"]
-        require(not data.get("selRows") and data.get("startrow", 0) == offset and len(rows) <= 250,
-                "流程页面已有选择或分页异常")
-        matches = []
-        for index, row in enumerate(rows, offset + 1):
-            pid, number, status, identity = (str(row[columns.index(k)]) for k in
-                                            ("FPROCINSTID", "FNUMBER", "FSTATUS", "FIDENTITYID"))
-            if pid == self.target.pid or number == self.target.instance:
-                require((pid, number, status, identity) ==
-                        (self.target.pid, self.target.instance, "运行中", str(index)), "实例行发生变化")
-                matches.append(index)
-        require(len(matches) <= 1, "实例行不唯一")
-        return (matches[0] if matches else None), len(rows)
+        require(isinstance(rows, list))
+        require(rows, "流程管理中心未返回目标实例，请核对原生数据权限、列表筛选及实例状态")
+        require(not data.get("selRows") and data.get("startrow") == 0, "流程页面已有选择或分页异常")
+        require(len(rows) == 1 and data.get("rowcount") == 1, "流程精确查询未返回唯一实例")
+        keys = ("FPROCINSTID", "FNUMBER", "FSTATUS", "FIDENTITYID")
+        require(all(columns.count(k) == 1 for k in keys), "流程列表列定义不唯一")
+        values = tuple(str(rows[0][columns.index(k)]) for k in keys)
+        require(values == (self.target.pid, self.target.instance, "运行中", "1"), "实例行发生变化")
 
     async def prepare(self):
         self.target = await self.locate()
         await self.permissions(self.target)
         page, url, columns = await self.open_grid()
-        for offset in range(0, 5000, 250):
-            index, size = await self.selected(url, columns, offset)
-            if index:
-                require(await self.locate() == self.target, "流程或单据已变化")
-                require((await self.selected(url, columns, offset))[0] == index, "列表选行已变化")
-                return page, index
-            if size < 250:
-                break
-        raise Refused("不在可见的前 5000 条运行实例中")
+        await self.verify_row(url, columns)
+        require(await self.locate() == self.target, "流程或单据已变化")
+        await self.verify_row(url, columns)
+        return page, 1
 
     async def execute(self, page, index):
         selection = {"FLIST": {"fieldKey": "FNumber", "row": index, "selRows": str(index),
@@ -299,6 +314,18 @@ class ProcessManager:
         result["instance_status"] = state
         result["running"] = bool(await self.running(t.number) or await self.tasks(t.number))
         return status == "D" and state == "4" and not result["running"]
+
+
+def child_form(actions, form):
+    return one([p for p in params(actions, "showDynamicForm") if p.get("formid") == form],
+               "未找到唯一流程管理子页面")
+
+
+def quick_panel(actions):
+    panel = one([p for p in params(actions, "UpdateControlStates") if p.get("key") == "FQKFILTERPANEL"],
+                "无法确认金蝶快捷过滤状态")
+    require(isinstance(panel.get("FilterRows"), list), "无法确认金蝶快捷过滤条件")
+    return panel
 
 
 def params(actions, name):
