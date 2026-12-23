@@ -289,6 +289,13 @@ class KingdeeLiteApplication:
         if not tool_allowed(name, context.allowed_tools):
             return tool_result({"ok": False, "error": {"type": "disallowed_tool", "message": f"Tool is not allowed for this token: {name}"}}, is_error=True)
         try:
+            if name == "kingdee_workflow_terminate_unaudit":
+                if not isinstance(arguments, dict) or type(arguments.get("dry_run", False)) is not bool:
+                    raise ValueError("dry_run must be a boolean")
+                for key in ("form_id", "bill_id", "instance_id", "instance_code", "opinion"):
+                    if key in arguments and not (isinstance(arguments[key], str)
+                                                 or (key == "bill_id" and type(arguments[key]) is int)):
+                        raise ValueError(f"Invalid {key}")
             coerced = coerce_arguments(tool.input_schema, arguments)
         except Exception as exc:
             return tool_result({"ok": False, "error": {"type": "invalid_arguments", "message": str(exc)}}, is_error=True)
@@ -297,6 +304,9 @@ class KingdeeLiteApplication:
                 audit.task_ref = audit.fingerprint("workflow-task", coerced.get("task_id"))
         acquired = self._tool_semaphore.acquire(timeout=float(os.getenv("MCP_TOOL_QUEUE_TIMEOUT_SECONDS", "3") or "3"))
         if not acquired:
+            if name == "kingdee_workflow_terminate_unaudit":
+                return tool_result({"success": False, "outcome": "not_executed", "retry_write": False,
+                                    "error": {"type": "server_busy", "message": "服务繁忙，未执行，请勿自动重试"}})
             return tool_result({"ok": False, "error": {"type": "server_busy", "message": "Server is busy; retry later"}}, is_error=True)
         image_acquired = False
         try:
@@ -323,6 +333,9 @@ class KingdeeLiteApplication:
                 self.check_delivery(context)
             except AuthError:
                 return withheld()
+            if name == "kingdee_workflow_terminate_unaudit":
+                return tool_result({"success": False, "outcome": "unknown", "retry_write": False,
+                                    "error": {"type": "unverified", "message": "请回查单据和实例，禁止自动重试"}})
             return tool_result({"ok": False, "error": {"type": type(exc).__name__, "message": str(exc)[:500]}}, is_error=True)
         finally:
             if image_acquired:

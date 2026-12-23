@@ -64,6 +64,7 @@ PYTHONPATH=src python -m pytest -q --ignore=tests/e2e tests
 | `kingdee_query_inventory`、`kingdee_query_materials` | 即时库存和物料 |
 | `kingdee_query_purchase_orders`、`kingdee_query_sale_orders` | 采购、销售订单 |
 | `kingdee_query_pending_approvals`、`kingdee_query_workflow_status` | 待办与流程状态 |
+| `kingdee_workflow_terminate_unaudit` | [终止且反审核](docs/workflow.md)：仅 write 且具备金蝶原生权限；先传 `dry_run: true` 预检，省略即执行，禁止自动重试 |
 | `kingdee_list_forms`、`kingdee_get_fields` | 表单与字段元数据 |
 
 ### 物料图片工具

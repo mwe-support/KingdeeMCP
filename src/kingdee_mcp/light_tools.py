@@ -11,6 +11,7 @@ from typing import Any, Awaitable, Callable
 from .auth import AuthError, OperatorContext
 from .kingdee_client import KingdeeWebAPIClient, metadata_summary, rows, simplify_view_result
 from .workflow import READ_TOOL_NAMES as WORKFLOW_READ_TOOL_NAMES, WorkflowService
+from . import workflow_termination
 
 ToolHandler = Callable[[dict[str, Any], OperatorContext], Awaitable[dict[str, Any]]]
 
@@ -585,6 +586,7 @@ MIGRATED_WRITE_TOOL_NAMES = frozenset(
         "kingdee_create_and_audit",
         "kingdee_push_and_audit",
         "kingdee_workflow_approve",
+        workflow_termination.TOOL,
         "kingdee_save_asset",
         "kingdee_push_stock_transfer",
         "kingdee_save_cost_adjustment",
@@ -1136,6 +1138,16 @@ def build_migrated_lightweight_tools(client: KingdeeWebAPIClient, *, existing: d
         )
 
     workflow = WorkflowService(client)
+
+    recent_terminations = {}
+
+    async def terminate_unaudit(args, context):
+        async with workflow._write_lock:
+            return await workflow_termination.terminate(client, context, args, recent_terminations)
+
+    tools[workflow_termination.TOOL] = ToolDefinition(
+        workflow_termination.TOOL, workflow_termination.DESCRIPTION,
+        workflow_termination.SCHEMA, terminate_unaudit)
     tools["kingdee_workflow_tasks"] = ToolDefinition(
         "kingdee_workflow_tasks", "查询当前认证用户的真实工作流任务；默认仅返回可处理待办。",
         workflow_tasks_schema(), workflow.list_tasks)
