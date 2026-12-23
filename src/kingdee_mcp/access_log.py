@@ -16,7 +16,8 @@ from typing import Any
 from .auth import OperatorContext
 
 MAX_ACCESS_LOG_RETENTION_DAYS = 30
-_WRITE_OPERATIONS = {"save", "submit", "audit", "unaudit", "delete", "push", "workflow_audit"}
+_WRITE_OPERATIONS = {"save", "submit", "audit", "unaudit", "delete", "push", "workflow_audit",
+                     "workflow_terminate_unaudit"}
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_.:/-]{1,128}")
 _MAX_UPSTREAM_EVENTS = 16
 

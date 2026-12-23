@@ -1,8 +1,8 @@
 # Workflow Approval
 
-The lightweight gateway uses the official Kingdee `DynamicFormService.WorkflowAudit`
+Task approval uses the official Kingdee `DynamicFormService.WorkflowAudit`
 endpoint, not traditional `Audit` or `UnAudit`.
-The existing Bearer mapping and LoginByAppSecret cookies remain in use.
+The gateway reuses the authenticated Kingdee user's LoginByAppSecret session.
 
 ## Tools
 
@@ -18,7 +18,7 @@ The existing Bearer mapping and LoginByAppSecret cookies remain in use.
   verified bill ID; otherwise it uses the task's bill number.
 
 The task_id is the receiver-item ID, not the material/bill ID or workflow instance
-ID. Legacy calls containing only form_id and bill_id now fail validation.
+ID. Approval calls containing only form_id and bill_id fail validation.
 Refresh the MCP client tool catalog after deployment.
 
 ## Identity and Authorization
@@ -39,6 +39,29 @@ states in active instances; `status=history` lists archived instances.
 Pagination is independent per source, identified by `source_form`. Each deployment must permit its users to read
 this object; permission or metadata errors fail rather than masquerading as an
 empty inbox. No direct database access or browser cookies are used.
+
+## 终止且反审核
+
+`kingdee_workflow_terminate_unaudit` 是 write 级流程管理动作，不是处理本人待办。
+示例（只读预检，替换示例 ID）：
+
+```json
+{"form_id":"SAL_OUTSTOCK","bill_id":"12345","dry_run":true}
+```
+
+- 指定 form_id 和 bill_id、instance_id、instance_code 中至少一项。多个条件必须一致。
+  有多中心绑定时还须指定可写 data_center。只支持可查询 FID、FBillNo、FDocumentStatus
+  且实例编码形如“单号_后缀”的表单。预检成功后建议携带返回的原实例内码和单据内码。
+- 不传 dry_run 或传 false 会执行不可逆动作。请先取得明确的业务授权。
+  不允许传用户、任意 URL、过滤器或按钮。opinion 最多 1000 字符，仅在原生意见框出现时
+  传递；opinion_sent 表示已发送，不表示已持久化。
+- 网关复用 WebAPI 会话初始化金蝶动态表单，验证金蝶组织权限、原生按钮和单条确认。
+  需要流程管理和相应单据数据权限；不要求客户端安装 GUI 或额外插件。
+  只检索当前页面可见的前 5000 条，布局、中文确认文案或状态不匹配时不继续。
+- success=true 且 outcome=terminated 要求成功提示、原单 D、原实例 4、无运行关联。
+  outcome=preflight 只表示预检。unknown 或连接中断不得重发，应在金蝶回查单据、
+  运行/历史实例和待办。无普通反审核兜底；确认后同一进程、同一中心 10 分钟内
+  阻止再次执行该实例，不跨重启或多副本。不得配置上游自动重放 POST。
 
 ## Workflow Semantics
 

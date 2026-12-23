@@ -18,7 +18,12 @@ KingdeeMCP 当前生产实现是一个轻量 MCP Gateway，用于让 MCP 客户�
 审批必须提供本人待办的 `task_id`，通过官方 WorkflowAudit 处理节点并提交审批意见，
 不再映射到传统 Audit/UnAudit。UserId 从登录响应解析，客户端不能指定其他审批人。
 默认 read/core 仍为 14 个工具；完整只读和 write 用户可查询本人任务。
-升级后请刷新客户端工具目录；旧的仅传 form_id/bill_id 的工作流调用会被拒绝。
+升级后请刷新客户端工具目录；审批本人待办仍必须传 task_id。
+
+管理运行中流程请使用 `kingdee_workflow_terminate_unaudit`（write）。
+这会执行金蝶“终止且反审核”，不是节点驳回。先用 `dry_run: true` 核实目标；
+不传 dry_run 即执行。必须有对应组织的金蝶流程终止及单据反审核权限。
+只认原单 D、原实例 4 且无运行实例；失败或超时禁止自动重试。
 网络超时后先查任务状态，不自动重试写操作。
 详见 [工作流工具链](docs/workflow.md) 和 [调用示例](examples/workflow-approve.md)。
 
