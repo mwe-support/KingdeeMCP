@@ -6,9 +6,11 @@ import sqlite3
 from types import SimpleNamespace
 
 import pytest
+from cryptography.fernet import Fernet
 
 from kingdee_mcp import dispatch, ha_store, voucher_generation
-from kingdee_mcp.auth import AuthError
+from kingdee_mcp.auth import AuthError, OperatorContext
+from kingdee_mcp.oauth_clients import ClientStore, binding_stamp
 from kingdee_mcp.centers import check_staff_access
 from kingdee_mcp.workflow_termination import ProcessManager
 
@@ -32,11 +34,18 @@ def pool():
             CREATE TABLE mcp_verify.schema_info(id int PRIMARY KEY, version int NOT NULL);
             INSERT INTO mcp_verify.schema_info VALUES (1, 2);
             CREATE TABLE mcp_verify.claims(ref text PRIMARY KEY, created bigint NOT NULL);
+            CREATE TABLE mcp_verify.clients(id text PRIMARY KEY, audience text, redirects text,
+                expires bigint, active bigint DEFAULT 0);
+            CREATE TABLE mcp_verify.grants(id text PRIMARY KEY, client text REFERENCES mcp_verify.clients(id)
+                ON DELETE CASCADE, subject text, binding text, access text UNIQUE, refresh text UNIQUE,
+                credentials bytea, deadline bigint, expires bigint, busy bigint DEFAULT 0);
+            CREATE TABLE mcp_verify.spent(token text PRIMARY KEY,
+                family text REFERENCES mcp_verify.grants(id) ON DELETE CASCADE);
             CREATE TABLE staff_sync.schedule(id int PRIMARY KEY, enabled boolean, last_ok timestamptz);
             CREATE TABLE staff_sync.denied(subject_hash text PRIMARY KEY);
             INSERT INTO staff_sync.schedule VALUES(1, true, now());
         """)
-    with ConnectionPool(kwargs={**kwargs, "options": "-c search_path=mcp_verify,pg_catalog",
+    with ConnectionPool(kwargs={**kwargs, "options": "-c search_path=mcp_verify,pg_catalog -c client_encoding=UTF8",
                                 "row_factory": ha_store.record_factory},
                         min_size=1, max_size=4, timeout=3, open=False) as pool:
         yield pool
@@ -96,6 +105,63 @@ def test_driver_preserves_named_and_positional_rows():
     assert row == (2,)
     assert row[0] == row["version"] == 2
     assert dict(row) == {"version": 2}
+
+
+def test_readiness_proves_unique_claim_and_rolls_it_back(pool, monkeypatch):
+    monkeypatch.setattr(ha_store, "_DATABASE", "kingdee_ci")
+    monkeypatch.setattr(ha_store, "_ROLE", "postgres")
+    with pool.connection() as db:
+        count = db.execute("SELECT count(*) FROM claims").fetchone()
+    identity = ha_store.ready()
+    assert len(identity) == 64 and ha_store.ready() == identity
+    with pool.connection() as db:
+        assert db.execute("SELECT count(*) FROM claims").fetchone() == count
+        db.execute("SELECT pg_advisory_xact_lock(22611231)")
+        assert not ha_store.ready()
+    with pool.connection() as db:
+        db.execute("ALTER TABLE claims DROP CONSTRAINT claims_pkey")
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            ha_store.ready()
+    finally:
+        with pool.connection() as db:
+            db.execute("ALTER TABLE claims ADD PRIMARY KEY(ref)")
+    assert ha_store.ready() == identity
+
+
+def test_fixed_grant_rotates_across_shared_database_and_rechecks_history():
+    from dataclasses import replace
+
+    key = Fernet.generate_key()
+    actor = OperatorContext("employee", "fixture", frozenset({"read"}), center_id="history",
+                            expected_user_id=12, binding_version=1)
+    centers = {"history": SimpleNamespace(config=SimpleNamespace(acct_id="fixture"))}
+    store = SimpleNamespace(centers=centers, contexts=lambda subject: {"history": actor},
+                            select=lambda subject, choices: choices["history"])
+
+    def node():
+        auth = SimpleNamespace(issuer="https://issuer.invalid", resource="https://fixture.invalid/mcp",
+                               client_id="fixed", centers=centers, store=store, authenticate=lambda _: actor)
+        return ClientStore(auth, None, key)
+
+    a, b = node(), node()
+    upstream = dict(access_token="synthetic", refresh_token="synthetic-refresh", expires_in=300)
+    stamp = binding_stamp(actor, store.contexts(actor.operator), centers)
+    pair = a.issue(a.fixed_client, actor.operator, upstream, family="fixture-family", approved=stamp)
+    original = b.authenticate(pair["access_token"])
+    original.check_grant()
+    next_pair = b.refresh(b.fixed_client, pair["refresh_token"], lambda **kwargs: upstream.copy())
+    with pytest.raises(AuthError):
+        original.check_grant()
+    reopened = node()
+    active = reopened.authenticate(next_pair["access_token"])
+    actor = replace(actor, allowed_tools=frozenset({"write"}), binding_version=2)
+    with pytest.raises(AuthError):
+        active.check_grant()
+    with pytest.raises(AuthError):
+        a.authenticate(next_pair["access_token"])
+    with pytest.raises(AuthError):
+        b.refresh(b.fixed_client, next_pair["refresh_token"], lambda **kw: pytest.fail("unexpected refresh"))
 
 
 @pytest.mark.parametrize("failure", ("revoked", "lost_lock"))

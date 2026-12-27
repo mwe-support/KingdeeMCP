@@ -300,9 +300,11 @@ class BindingFlow:
         self.clients = ClientStore.configured(verifier)
         self.centers = getattr(verifier, "centers", None)
         self.accounts = None
+        self.fixed = None
         if self.centers:
             from .account import AccountFlow
             self.accounts = AccountFlow(self)
+            self.fixed = self.clients or ClientStore.fixed_only(verifier, store.filename)
         self.pending = {}
         self.lock = threading.Lock()
         self.recent = {}
@@ -346,8 +348,9 @@ class BindingFlow:
         return 200, self.save("form", csrf, login), page(message, csrf, username, error=error)
 
     def metadata(self):
-        return {**({"registration_endpoint": ORIGIN + REGISTER, "revocation_endpoint": ORIGIN + REVOKE,
-                    "revocation_endpoint_auth_methods_supported": ["none"]} if self.clients else {}),
+        return {**({"registration_endpoint": ORIGIN + REGISTER} if self.clients else {}),
+                **({"revocation_endpoint": ORIGIN + REVOKE,
+                    "revocation_endpoint_auth_methods_supported": ["none"]} if self.clients or self.fixed else {}),
                 "issuer": self.auth.resource, "authorization_endpoint": ORIGIN + AUTHORIZE,
                 "token_endpoint": ORIGIN + TOKEN, "response_types_supported": ["code"],
                 "grant_types_supported": ["authorization_code", "refresh_token"],
@@ -435,6 +438,12 @@ class BindingFlow:
                 f'<a href="{link}" rel="noreferrer" referrerpolicy="no-referrer">返回 Cursor</a></main>'))
         return 303, "", destination
 
+    def revoke(self, client, token, audit=None):
+        if client == self.auth.client_id and self.fixed:
+            self.fixed.revoke(self.fixed.fixed_client, token, audit)
+        elif self.clients and client.startswith("kd_"):
+            self.clients.revoke(client, token, audit)
+
     def exchange(self, body, audit=None):
         audit = audit or BindingAudit()
         try:
@@ -464,6 +473,13 @@ class BindingFlow:
                     current = self.accounts.authorization_stamp(login)
                     if not current or login.approved != current:
                         return 400, {"error": "invalid_grant"}
+                    family = secrets.token_urlsafe(24)
+                    elapsed = int(time.monotonic() - login.deadline + 300)
+                    result = self.fixed.issue(self.fixed.fixed_client, login.subject, tokens,
+                                              elapsed=elapsed, family=family, approved=login.approved)
+                    audit.flow_id = login.flow_id
+                    audit.link(self.fixed.fixed_client, family, "issued")
+                    return 200, result
                 if dynamic:
                     audit.flow_id = login.flow_id
                     audit.link(client, login.family, "exchange_failed")
@@ -476,6 +492,8 @@ class BindingFlow:
                 self.limit("refresh:" + client, 90)
                 if dynamic:
                     return 200, self.clients.refresh(client, q["refresh_token"], self.upstream, audit)
+                if self.fixed:
+                    return 200, self.fixed.refresh(self.fixed.fixed_client, q["refresh_token"], self.upstream, audit)
                 if q["refresh_token"].startswith("kdr_"):
                     return 400, {"error": "invalid_grant"}
                 tokens = self.upstream(grant_type="refresh_token", refresh_token=q["refresh_token"])
@@ -483,9 +501,6 @@ class BindingFlow:
                 return 400, {"error": "unsupported_grant_type"}
             ctx = self.auth.authenticate("Bearer " + tokens["access_token"])
             if not ctx.kingdee_username and not (self.centers and self.store.contexts(ctx.operator)):
-                return 400, {"error": "invalid_grant"}
-            if q["grant_type"] == "authorization_code" and self.accounts and (
-                    ctx.operator != login.subject or self.accounts.authorization_stamp(login) != login.approved):
                 return 400, {"error": "invalid_grant"}
             result = {k: tokens[k] for k in ("access_token", "refresh_token", "scope", "expires_in") if k in tokens}
             result["token_type"] = "Bearer"

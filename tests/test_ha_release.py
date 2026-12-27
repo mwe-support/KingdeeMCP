@@ -33,6 +33,14 @@ def test_rejects_missing_runtime_and_legacy_release(tmp_path):
         gate.verify(tmp_path, tmp_path)
 
 
+def test_preflight_rejects_precompiled_runtime(tmp_path):
+    runtime = tmp_path / "kingdee_mcp"
+    shutil.copytree(gate.SOURCE, runtime, ignore=shutil.ignore_patterns("__pycache__"))
+    (runtime / "stale.pyc").write_bytes(b"fixture")
+    with pytest.raises(ValueError, match="must not contain Python bytecode"):
+        gate.verify(gate.SOURCE, runtime)
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux process mount namespace")
 def test_runtime_gate_rejects_changed_invocation_and_stale_source(tmp_path, monkeypatch):
     import os
@@ -43,7 +51,8 @@ def test_runtime_gate_rejects_changed_invocation_and_stale_source(tmp_path, monk
     shutil.copytree(gate.SOURCE, runtime, ignore=shutil.ignore_patterns("__pycache__"))
     info = {
         "ok": True, "store": "postgres", "schema": "mcp_verify", "schema_version": 2,
-        "primary": True, "directory_ready": True, "direct_erp": True, "write_guard": True,
+        "primary": True, "directory_ready": True, "direct_erp": True, "claim_probe": "rollback_ok",
+        "oauth_mode": "fixed+dcr", "database_id": "a" * 64,
         "pid": pid, "invocation": invocation, "mount_namespace": os.readlink("/proc/self/ns/mnt"),
         "package": str(runtime), "build_id": gate.build_id(gate.source_hashes(runtime)),
         "centers": {
@@ -56,12 +65,13 @@ def test_runtime_gate_rejects_changed_invocation_and_stale_source(tmp_path, monk
 
     def check():
         return gate.verify_service(gate.SOURCE, runtime, "fake.service", 18299,
-                                   "mcp_verify", "active_legacy", "write")
+                                   "mcp_verify", "active_legacy", "write", "fixed+dcr", "a" * 64)
 
     assert check() == []
     for key, invalid in (("pid", pid + 1), ("invocation", "stale"), ("mount_namespace", "mnt:[0]"),
                          ("package", "/incorrect/package"), ("build_id", "older"),
-                         ("store", "sqlite"), ("directory_ready", False)):
+                         ("store", "sqlite"), ("directory_ready", False), ("oauth_mode", "fixed"),
+                         ("database_id", "b" * 64), ("claim_probe", None)):
         original = info[key]
         info[key] = invalid
         with pytest.raises(ValueError, match="identity or HA readiness"):
@@ -81,7 +91,7 @@ def test_ha_readiness_requires_postgres_and_explicit_center_policy(monkeypatch):
 
     app = SimpleNamespace(release={"build_id": "fixture"}, runtime=None, oauth=None, binding=None)
     assert KingdeeLiteApplication.ha_readiness(app)[0] == 503
-    app.oauth, app.binding = object(), object()
+    app.oauth, app.binding = object(), SimpleNamespace(fixed=object(), clients=None)
     app.runtime = SimpleNamespace(centers={
         "production": SimpleNamespace(environment="production", ceiling="write", limit=2),
         "history": SimpleNamespace(environment="active_legacy", ceiling="write", limit=2),
@@ -92,9 +102,12 @@ def test_ha_readiness_requires_postgres_and_explicit_center_policy(monkeypatch):
     monkeypatch.setenv("MWE_PG_SCHEMA", "mcp_verify")
     monkeypatch.setattr(ha_store, "ready", lambda: False)
     assert KingdeeLiteApplication.ha_readiness(app)[0] == 503
-    monkeypatch.setattr(ha_store, "ready", lambda: True)
+    monkeypatch.setattr(ha_store, "ready", lambda: "a" * 64)
     status, body = KingdeeLiteApplication.ha_readiness(app)
-    assert status == 200 and body["schema_version"] == 2 and body["write_guard"]
+    assert status == 200 and body["schema_version"] == 2 and body["claim_probe"] == "rollback_ok"
+    assert body["oauth_mode"] == "fixed" and body["database_id"] == "a" * 64
+    app.binding.clients = object()
+    assert KingdeeLiteApplication.ha_readiness(app)[1]["oauth_mode"] == "fixed+dcr"
     del app.runtime.centers["history"]
     assert KingdeeLiteApplication.ha_readiness(app)[0] == 503
 

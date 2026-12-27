@@ -12,8 +12,9 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "src" / "kingdee_mcp"
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(SOURCE.parent))
-from kingdee_mcp.release_runtime import build_id, source_hashes
+from kingdee_mcp.release_runtime import build_id, require_source_only, source_hashes
 
 HA_FILES = {
     "dispatch.py", "ha_store.py", "ha_transport.py", "metrics.py", "query_policy.py",
@@ -26,6 +27,7 @@ def verify(release: Path, runtime: Path) -> list[str]:
     if not HA_FILES <= expected.keys():
         raise ValueError("release does not contain the integrated HA modules")
     actual = source_hashes(runtime)
+    require_source_only(runtime)
     return [
         *(f"missing: {name}" for name in sorted(expected.keys() - actual.keys())),
         *(f"unexpected: {name}" for name in sorted(actual.keys() - expected.keys())),
@@ -61,7 +63,8 @@ def probe(port):
         return json.loads(response.read(16385))
 
 
-def verify_service(release, expected_package, unit, port, schema, history_mode, history_ceiling):
+def verify_service(release, expected_package, unit, port, schema, history_mode, history_ceiling,
+                   oauth_mode, database_id):
     if sys.platform != "linux" or not expected_package.is_absolute() or ".." in expected_package.parts:
         raise ValueError("service check requires Linux and the expected absolute import path")
     pid, invocation = unit_identity(unit)
@@ -70,7 +73,8 @@ def verify_service(release, expected_package, unit, port, schema, history_mode, 
     info = probe(port)
     expected = {
         "ok": True, "store": "postgres", "schema": schema, "schema_version": 2,
-        "primary": True, "directory_ready": True, "direct_erp": True, "write_guard": True,
+        "primary": True, "directory_ready": True, "direct_erp": True, "claim_probe": "rollback_ok",
+        "oauth_mode": oauth_mode, "database_id": database_id,
         "pid": pid, "invocation": invocation, "mount_namespace": namespace,
         "package": str(expected_package), "build_id": build_id(source_hashes(release)),
     }
@@ -100,14 +104,18 @@ def main() -> int:
     parser.add_argument("--schema", choices=("mcp_live", "mcp_verify"))
     parser.add_argument("--history-mode", choices=("historical", "active_legacy"))
     parser.add_argument("--history-ceiling", choices=("read", "write"))
+    parser.add_argument("--oauth-mode", choices=("fixed", "fixed+dcr"))
+    parser.add_argument("--database-id", help="approved shared cluster/database/schema fingerprint")
     args = parser.parse_args()
-    if args.unit and (not all((args.expected_package, args.port, args.schema, args.history_mode, args.history_ceiling))
-                      or not 0 < args.port <= 65535):
-        parser.error("service check requires package, local port, schema and history policy")
+    if args.unit and (not all((args.expected_package, args.port, args.schema, args.history_mode,
+                               args.history_ceiling, args.oauth_mode, args.database_id))
+                      or not 0 < args.port <= 65535 or not re.fullmatch(r"[0-9a-f]{64}", args.database_id)):
+        parser.error("service check requires package, local port, schema, history/OAuth policy and database ID")
     try:
         if args.unit:
             differences = verify_service(SOURCE, args.expected_package, args.unit, args.port,
-                                         args.schema, args.history_mode, args.history_ceiling)
+                                         args.schema, args.history_mode, args.history_ceiling,
+                                         args.oauth_mode, args.database_id)
         else:
             differences = verify(SOURCE, args.preflight_package)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:

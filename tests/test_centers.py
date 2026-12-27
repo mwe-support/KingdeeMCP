@@ -6,6 +6,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from cryptography.fernet import Fernet
 
 from kingdee_mcp.auth import AuthError
 from kingdee_mcp.centers import CenterBindings, load_centers
@@ -31,6 +32,7 @@ def create_config(root, second=True):
 @pytest.fixture
 def gateway(tmp_path, monkeypatch):
     config = create_config(tmp_path)
+    (tmp_path / "oauth-fernet.key").write_bytes(Fernet.generate_key())
     (tmp_path/"bindings.json").write_text("{}")
     for k, v in {
         "MCP_AUTH_MODE":"casdoor", "MCP_TRANSPORT":"streamable-http", "MCP_AUTH_ISSUER_URL":ISSUER,

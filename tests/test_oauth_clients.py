@@ -6,6 +6,7 @@ import json
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -365,6 +366,7 @@ def test_registration_expiry_and_duplicate_fields(flow):
 def multi(gateway, tmp_path):
     f=gateway.binding
     f.clients=ClientStore(f.auth,tmp_path/"multi.db",Fernet.generate_key())
+    f.fixed = f.clients
     f.auth.authenticate=lambda _: f.store.select("employee")
     f.upstream=lambda **kw: SAMPLE.copy()
     return gateway
@@ -405,6 +407,65 @@ def test_consents_to_admin_managed_binding_even_when_not_editable(multi):
     status, pair = redeem(flow, code)
     assert status == 200
     assert flow.clients.authenticate(pair["access_token"]).allowed_tools >= {"write"}
+
+
+@pytest.mark.parametrize("action", ["add", "rebind", "version", "upgrade", "downgrade"])
+def test_fixed_grant_freezes_permissions_on_request_refresh_and_delivery(gateway, monkeypatch, action):
+    flow = gateway.binding
+    client = flow.auth.client_id
+    flow.auth.authenticate = lambda _: flow.store.select("employee")
+    flow.upstream = lambda **kw: SAMPLE.copy()
+    if action == "upgrade":
+        flow.store.change_role("employee", "production", "read", 1)
+    status, pair = redeem(flow, consent(flow, client, uri=REDIRECT))
+    assert status == 200 and pair["access_token"].startswith("kda_")
+    headers = {"Authorization": "Bearer " + pair["access_token"]}
+    actor = gateway.context_from_headers(headers)
+    assert actor.grant and actor.grant.client == flow.fixed.fixed_client
+    gateway.check_delivery(actor)
+    with pytest.raises(AuthError, match="renewed"):
+        gateway.context_from_headers({"Authorization": "Bearer " + SAMPLE["access_token"]})
+
+    called = []
+    monkeypatch.setattr(flow, "upstream", lambda **kw: called.append(kw) or SAMPLE.copy())
+    change(flow.store, action)
+    with pytest.raises(AuthError):
+        gateway.context_from_headers(headers)
+    with pytest.raises(AuthError):
+        gateway.check_delivery(actor)
+    refresh = dict(client_id=client, grant_type="refresh_token", refresh_token=pair["refresh_token"])
+    assert redeem(flow, refresh)[0] == 400
+    assert redeem(flow, refresh | {"refresh_token": SAMPLE["refresh_token"]})[0] == 400
+    assert not called
+
+
+def test_fixed_grant_and_refresh_survive_reopening_gateway(gateway, monkeypatch):
+    flow = gateway.binding
+    key_path = Path(flow.store.filename).parent / "oauth-fernet.key"
+    flow.auth.authenticate = lambda _: flow.store.select("employee")
+    flow.upstream = lambda **kw: SAMPLE.copy()
+    client = flow.auth.client_id
+    status, original = redeem(flow, consent(flow, client, uri=REDIRECT))
+    assert status == 200
+    reopened = KingdeeLiteApplication()
+    try:
+        assert reopened.binding.fixed.path == flow.fixed.path and key_path.is_file()
+        monkeypatch.setattr(reopened.oauth, "authenticate", lambda _: reopened.runtime.store.select("employee"))
+        monkeypatch.setattr(reopened.binding, "upstream", lambda **kw: SAMPLE.copy())
+        assert reopened.context_from_headers({"Authorization": "Bearer " + original["access_token"]}).grant
+        status, rotated = redeem(reopened.binding, dict(client_id=client, grant_type="refresh_token",
+                                                        refresh_token=original["refresh_token"]))
+        assert status == 200 and rotated["access_token"] != original["access_token"]
+        with pytest.raises(AuthError):
+            gateway.context_from_headers({"Authorization": "Bearer " + original["access_token"]})
+        assert gateway.context_from_headers({"Authorization": "Bearer " + rotated["access_token"]}).grant
+        assert flow.metadata()["revocation_endpoint"] == ORIGIN + REVOKE
+        assert "registration_endpoint" not in flow.metadata()
+        reopened.binding.revoke(client, rotated["refresh_token"])
+        with pytest.raises(AuthError):
+            gateway.context_from_headers({"Authorization": "Bearer " + rotated["access_token"]})
+    finally:
+        reopened.close()
 
 
 @pytest.mark.parametrize("action",["add","rebind","version","upgrade","downgrade"])

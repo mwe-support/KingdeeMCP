@@ -57,7 +57,7 @@ class GrantGuard:
                 row = db.execute("""SELECT * FROM grants WHERE id=? AND client=? AND subject=?
                     AND access=? AND binding=? AND deadline>?""", (self.family, self.client,
                     context.operator, self.access_hash, self.binding, time.time())).fetchone()
-            if not row or not self.store.redirects(self.client):
+            if not row or not self.store.client_enabled(self.client):
                 raise AuthError("Grant revoked")
             ctx, stamp, choices = self.store.identity(self.store.credentials(row)["access"], context.operator)
             actual = choices.get(context.center_id) if context.center_id else ctx
@@ -142,12 +142,18 @@ class ClientStore:
         providers = set(os.getenv("MCP_DCR_PROVIDERS", "").split())
         return cls(auth, root / "clients.sqlite3", key.read_bytes().strip(), providers)
 
+    @classmethod
+    def fixed_only(cls, auth, binding_path):
+        key = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "oauth-fernet.key"
+        return cls(auth, Path(binding_path).with_name("fixed-oauth.sqlite3"), key.read_bytes().strip())
+
     def __init__(self, auth, path, key, providers=frozenset()):
         if not providers <= PROVIDERS.keys():
             raise ValueError("Unknown callback provider")
         self.auth, self.path, self.providers = auth, path, providers
         self.cipher = Fernet(key)
         self.audience = digest(json.dumps([auth.issuer, auth.resource, auth.client_id]))
+        self.fixed_client = "fixed:" + self.audience
         if ha_store.enabled():
             ha_store.validate("oauth")
             return
@@ -203,6 +209,8 @@ class ClientStore:
                          token_endpoint_auth_method="none")
 
     def redirects(self, client):
+        if not client.startswith("kd_"):
+            return []
         with self.db() as db:
             row = db.execute("SELECT redirects FROM clients WHERE id=? AND audience=? AND expires>?",
                              (client, self.audience, time.time())).fetchone()
@@ -212,6 +220,13 @@ class ClientStore:
         if set(uris) == CURSOR_DESKTOP and "cursor" not in self.providers:
             return []
         return [uri for uri in uris if local(uri) or any(uri in PROVIDERS[k] for k in self.providers)]
+
+    def client_enabled(self, client):
+        if client != self.fixed_client:
+            return bool(self.redirects(client))
+        with self.db() as db:
+            return bool(db.execute("""SELECT 1 FROM clients WHERE id=? AND audience=?
+                AND active=1 AND expires>?""", (client, self.audience, time.time())).fetchone())
 
     def allowed(self, client, uri):
         target = local(uri)
@@ -248,7 +263,8 @@ class ClientStore:
         return data
 
     def issue(self, client, subject, tokens, *, family, approved, elapsed=0, prior=None):
-        if not self.redirects(client):
+        fixed = client == self.fixed_client
+        if (not fixed or prior) and not self.client_enabled(client):
             raise AuthError("Registration expired")
         _, stamp, _ = self.identity(tokens["access_token"], subject)
         ttl = min(int(tokens["expires_in"]) - elapsed, 1800)
@@ -272,6 +288,11 @@ class ClientStore:
                     raise AuthError("Grant no longer active")
                 db.execute("INSERT INTO spent VALUES(?,?)", (prior["refresh"], family))
             else:
+                if fixed:
+                    # The reserved ID is not a DCR registration and is never advertised.
+                    db.execute("""INSERT INTO clients(id,audience,redirects,expires,active)
+                        VALUES(?,?,?,?,1) ON CONFLICT (id) DO UPDATE SET expires=excluded.expires""",
+                               (client, self.audience, "[]", now + 90 * DAY))
                 registration = db.execute("SELECT active FROM clients WHERE id=? AND audience=? AND expires>?",
                                           (client, self.audience, now)).fetchone()
                 if not registration:
@@ -286,12 +307,13 @@ class ClientStore:
         return dict(access_token=access, refresh_token=refresh, token_type="Bearer",
                     scope="openid", expires_in=ttl)
 
-    def authenticate(self, token):
+    def authenticate(self, token, *, allow_dynamic=True):
         try:
             with self.db() as db:
                 row = db.execute("SELECT * FROM grants WHERE access=? AND deadline>?",
                                  (digest(token), time.time())).fetchone()
-            if not row or not self.redirects(row["client"]):
+            if (not row or (not allow_dynamic and row["client"] != self.fixed_client)
+                    or not self.client_enabled(row["client"])):
                 raise AuthError("No active grant")
             ctx, stamp, _ = self.identity(self.credentials(row)["access"], row["subject"])
             if stamp != row["binding"]:
@@ -324,6 +346,12 @@ class ClientStore:
             raise AuthError("Invalid refresh grant")
         try:
             check_staff_access(row["subject"])
+            if client == self.fixed_client:
+                store = self.auth.store
+                choices = store.contexts(row["subject"])
+                current = store.select(row["subject"], choices=choices)
+                if binding_stamp(current, choices, store.centers) != row["binding"]:
+                    raise AuthError("Fixed grant permissions changed")
             previous = self.credentials(row)["refresh"]
             fresh = upstream(grant_type="refresh_token", refresh_token=previous)
             fresh.setdefault("refresh_token", previous)

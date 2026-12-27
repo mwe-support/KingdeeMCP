@@ -193,6 +193,8 @@ class KingdeeLiteApplication:
                 raise ValueError("Casdoor issuer differs from site policy")
             if self.transport_config.transport != "streamable-http" or self.auth.auth_disabled:
                 raise ValueError("Configured centers require authenticated HTTP")
+            if not os.getenv("MCP_BINDING_DB"):
+                raise ValueError("Configured centers require the persisted authorization store")
             if json.loads(Path(os.environ["MCP_OAUTH_BINDINGS"]).read_text(encoding="utf-8")) != {}:
                 raise ValueError("Migrate legacy manual rules before enabling centers")
             store = CenterBindings(os.environ["MCP_BINDING_DB"], self.transport_config.issuer_url, centers)
@@ -235,10 +237,12 @@ class KingdeeLiteApplication:
             return HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False}
         try:
             centers = self.runtime.centers
-            if (not {"production", "history"} <= centers.keys()
+            if (not self.binding.fixed or not {"production", "history"} <= centers.keys()
                     or centers["production"].environment != "production"
-                    or centers["history"].environment not in {"historical", "active_legacy"}
-                    or not ha_store.ready()):
+                    or centers["history"].environment not in {"historical", "active_legacy"}):
+                return HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False}
+            database = ha_store.ready()
+            if not database:
                 return HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False}
             ha_transport.trust()
         except (OSError, ValueError, LookupError, sqlite3.Error, RuntimeError):
@@ -248,7 +252,9 @@ class KingdeeLiteApplication:
         return HTTPStatus.OK, {**self.release, "ok": True, "store": "postgres",
                                "schema": os.environ["MWE_PG_SCHEMA"], "schema_version": 2,
                                "primary": True, "directory_ready": True, "direct_erp": True,
-                               "write_guard": True, "centers": policy}
+                               "database_id": database, "claim_probe": "rollback_ok",
+                               "oauth_mode": "fixed+dcr" if self.binding.clients else "fixed",
+                               "centers": policy}
 
     def close(self) -> None:
         self._runner.close()
@@ -259,6 +265,10 @@ class KingdeeLiteApplication:
         if self.oauth:
             header = next((v for k, v in headers.items() if k.lower() == "authorization"), "")
             scheme, _, token = header.partition(" ")
+            if self.binding and self.binding.fixed:
+                if scheme.lower() != "bearer" or not token.startswith("kda_"):
+                    raise AuthError("MCP authorization must be renewed")
+                return self.binding.fixed.authenticate(token, allow_dynamic=bool(self.binding.clients))
             if self.binding and self.binding.clients and scheme.lower() == "bearer" and token.startswith("kda_"):
                 return self.binding.clients.authenticate(token)
             return self.oauth.authenticate(header)
@@ -864,7 +874,7 @@ def _build_http_handler(app: KingdeeLiteApplication) -> type[BaseHTTPRequestHand
                     status, data = flow.clients.register(body, audit)
                 elif self.path == REVOKE and content == "application/x-www-form-urlencoded":
                     q = fields(body.decode())
-                    flow.clients.revoke(q["client_id"], q["token"], audit)
+                    flow.revoke(q["client_id"], q["token"], audit)
                     status, data = 200, {}
                 elif self.path == TOKEN and content == "application/x-www-form-urlencoded":
                     status, data = flow.exchange(body, audit)
@@ -905,7 +915,8 @@ def _build_http_handler(app: KingdeeLiteApplication) -> type[BaseHTTPRequestHand
                 return
             if app.binding and self.path.partition("?")[0] in {BASE, ACCOUNT}:
                 return self._binding_response("POST", body)
-            if app.binding and (self.path == TOKEN or app.binding.clients and self.path in (REGISTER, REVOKE)):
+            if app.binding and (self.path == TOKEN or (app.binding.clients and self.path == REGISTER)
+                                or ((app.binding.clients or app.binding.fixed) and self.path == REVOKE)):
                 return self._oauth_post(body)
             self._handle_json_request("POST", body)
 

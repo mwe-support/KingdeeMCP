@@ -39,8 +39,7 @@ def capture() -> dict:
     hashes = source_hashes(package)
     # HA releases ship source only. Refuse cached bytecode even if CPython
     # would consider it current, and refuse split imports from outside the tree.
-    if any(package.rglob("*.pyc")):
-        raise RuntimeError("HA release package must not contain Python bytecode")
+    require_source_only(package)
     for name, module in tuple(sys.modules.items()):
         if name == "kingdee_mcp" or name.startswith("kingdee_mcp."):
             path = Path(module.__file__).resolve()
@@ -53,3 +52,8 @@ def capture() -> dict:
         "invocation": os.environ.get("INVOCATION_ID"),
         "mount_namespace": os.readlink("/proc/self/ns/mnt") if sys.platform == "linux" else None,
     }
+
+
+def require_source_only(package: Path) -> None:
+    if any(package.rglob("*.pyc")):
+        raise ValueError("HA release package must not contain Python bytecode")

@@ -1,6 +1,8 @@
 """Shared state for the two Kingdee runtimes; only the v2 schema is supported."""
 import ipaddress
+import hashlib
 import os
+import secrets
 import sqlite3
 import threading
 import time
@@ -11,6 +13,8 @@ from . import metrics
 
 _DB_NETWORKS = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")))
 
+_DATABASE = "kingdee_mcp"
+_ROLE = "mcp_app"
 _mode = os.getenv("MWE_STORE", "sqlite")
 if _mode not in {"postgres", "sqlite"}:
     raise RuntimeError("MWE_STORE must be postgres or sqlite")
@@ -53,7 +57,7 @@ def get_pool():
             if not private or schema not in ("mcp_live", "mcp_verify"):
                 raise RuntimeError("Unexpected database scope")
             password = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "mcp-db").read_text().strip()
-            _pool = ConnectionPool(kwargs=dict(host=endpoint,port=15433,dbname='kingdee_mcp',user='mcp_app',
+            _pool = ConnectionPool(kwargs=dict(host=endpoint,port=15433,dbname=_DATABASE,user=_ROLE,
                   password=password,sslmode='disable',connect_timeout=3,application_name='kingdee-mcp-ha',
                   options=f"-c search_path={schema},pg_catalog -c statement_timeout=5000 -c lock_timeout=2000 -c idle_in_transaction_session_timeout=10000",
                   row_factory=record_factory), min_size=1,max_size=12, timeout=3,max_idle=120,
@@ -113,9 +117,30 @@ def ready():
                NOT pg_is_in_recovery() AND current_setting('transaction_read_only')='off',
                (SELECT version FROM schema_info WHERE id=1), enabled, last_ok IS NOT NULL
                FROM staff_sync.schedule WHERE id=1""").fetchone()
+        if not (row and row[:5] == (_DATABASE, _ROLE, schema, True, 2) and row[5] and row[6]):
+            return None
         db.execute("SELECT subject_hash FROM staff_sync.denied LIMIT 0")
-    return bool(row and row[:5] == ("kingdee_mcp", "mcp_app", schema, True, 2)
-                and row[5] and row[6])
+        identity = db.execute("""SELECT system_identifier::text,
+            (SELECT oid FROM pg_database WHERE datname=current_database())
+            FROM pg_catalog.pg_control_system()""").fetchone()
+        if not identity or not all(identity):
+            return None
+        # A separate advisory key avoids disrupting business write traffic. A
+        # savepoint rolls back the probe even when its assertions fail.
+        if not db.execute("SELECT pg_try_advisory_xact_lock(?)", (22611231,)).fetchone()[0]:
+            return None
+        ref = secrets.token_hex(32)
+        # psycopg creates a nested savepoint and also handles SQL errors without
+        # masking the original exception on a failed transaction.
+        with db.conn.transaction(force_rollback=True):
+            args = (ref, 0)
+            first = db.execute("INSERT INTO claims(ref,created) VALUES(?,?) ON CONFLICT(ref) DO NOTHING", args)
+            if first.rowcount != 1:
+                return None
+            duplicate = db.execute("INSERT INTO claims(ref,created) VALUES(?,?) ON CONFLICT(ref) DO NOTHING", args)
+            if duplicate.rowcount != 0:
+                return None
+    return hashlib.sha256(f"{identity[0]}:{identity[1]}:{schema}".encode("ascii")).hexdigest()
 
 def validate(kind):
     with connect() as db:
