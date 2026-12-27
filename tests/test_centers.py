@@ -93,38 +93,41 @@ def test_migration_is_atomic_and_idempotent(tmp_path):
         store.select("one")
 
 
-def test_active_history_normalizes_implicit_roles_and_requires_approval_of_new_generation(tmp_path):
+@pytest.mark.parametrize("profile", ["write", "read"])
+def test_active_history_preserves_individual_limits_across_restart_and_rebinding(tmp_path, profile):
     centers = load_centers(create_config(tmp_path), tmp_path)
+    centers["history"] = replace(centers["history"], environment="active_legacy", ceiling="write")
     path = tmp_path / "roles.sqlite3"
     store = CenterBindings(path, ISSUER, centers)
-    store.add("implicit", "shared", 1, "history")
-    store.add("released", "shared", 2, "history")
-    store.add("approved", "shared", 3, "history")
-    with store.connect() as db:
-        db.execute("UPDATE bindings SET profile='write' WHERE center_id='history'")
-        db.execute("DELETE FROM bindings WHERE subject='released'")
-        db.execute("INSERT INTO released_bindings VALUES(?,?,?,?,?)", (ISSUER, "released", "history", "write", 2))
-        db.execute("""INSERT INTO permission_changes(changed,issuer,subject,center_id,old_role,new_role,version)
-                      VALUES(?,?,?,?,?,?,?)""", (1, ISSUER, "approved", "history", "read", "write", 1))
-    stale = store.select("implicit", "history")
-    assert "write" not in stale.allowed_tools
-    centers = {**centers, "history": replace(centers["history"], environment="active_legacy", ceiling="write")}
+    assert store.visible("member")["history"]["role"] == "write"
+    store.add("member", "fixture", 1, "history")
+    first = store.select("member", "history")
+    assert "write" in first.allowed_tools
+    if profile == "read":
+        store.change_role("member", "history", "read", 1)
+        with pytest.raises(AuthError):
+            store.check(first)
+    before = store.select("member", "history")
     for _ in range(2):
         store = CenterBindings(path, ISSUER, centers)
-        assert store.select("implicit", "history").binding_version == 2
-        assert "write" not in store.select("implicit", "history").allowed_tools
-        assert "write" in store.select("approved", "history").allowed_tools
-        with store.connect() as db:
-            assert db.execute("SELECT profile,version FROM released_bindings").fetchone() == ("read", 3)
+        assert store.select("member", "history") == before
+        assert profile in before.allowed_tools
+    version = before.binding_version
+    store.update_account("member", "history", "rebind", version, "different", 2)
+    assert profile in store.select("member", "history").allowed_tools
+    store.update_account("member", "history", "remove", version + 1)
+    store = CenterBindings(path, ISSUER, centers)
+    assert store.visible("member")["history"]["role"] == profile
+    store.add("member", "again", 3, "history")
+    assert profile in store.select("member", "history").allowed_tools
+    assert store.select("member", "history").binding_version == version + 3
     with pytest.raises(AuthError):
-        store.check(stale)
-    store.add("released", "shared", 2, "history")
-    assert "write" not in store.select("released", "history").allowed_tools
-    assert store.select("released", "history").binding_version == 4
-    assert store.change_role("implicit", "history", "write", 2) == 3
-    assert "write" in store.select("implicit", "history").allowed_tools
-    store.update_account("implicit", "history", "rebind", 3, "different", 4)
-    assert "write" not in store.select("implicit", "history").allowed_tools
+        store.check(before)
+    for environment in ("historical", "active_legacy"):
+        limited = dict(centers, history=replace(centers["history"], environment=environment, ceiling="read"))
+        assert "read" in CenterBindings(path, ISSUER, limited).select("member", "history").allowed_tools
+    store.change_role("member", "history", "disabled", version + 3)
+    assert not CenterBindings(path, ISSUER, centers).contexts("member")
 
 
 def test_admin_and_targeted_writes(gateway,monkeypatch):

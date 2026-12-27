@@ -15,7 +15,7 @@
 
 ## 配置中心
 
-production 使用现有独立应用。`history` 声明为 `historical` 时强制只读。对于 `active_legacy` 在用旧账套，允许写入必须同时满足写上限、管理员对当前绑定版本的显式授权及 ERP 原生权限。新绑定或重新绑定初始只读。`sandbox` 仅测试且不能设为默认。未启用中心不读凭据。
+production 使用现有独立应用。`history` 声明为 `historical` 时强制只读。`active_legacy` 是在用旧账套，首次绑定默认 write，个人 read 限制在重新绑定、解绑再绑定后仍有效；实际权限受中心上限和 ERP 授权约束。`sandbox` 仅测试且不能设为默认。未启用中心不读凭据。
 编辑测试凭据：sudoedit /etc/kingdee-mcp-new/centers/sandbox.env。
 使用独立的 KINGDEE_ACCT_ID、KINGDEE_APP_ID、KINGDEE_APP_SEC。保留现有 HTTPS 地址、LCID 和 TTL。
 仅填写不会启用。验收后由管理员在 systemd drop-in 的 [Service] 中加入对应项，例如：

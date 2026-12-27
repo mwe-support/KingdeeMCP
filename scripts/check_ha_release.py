@@ -63,8 +63,19 @@ def probe(port):
         return json.loads(response.read(16385))
 
 
+def check_centers(centers, history_mode, history_ceiling, include_sandbox):
+    expected = {
+        "production": {"environment": "production", "ceiling": "write", "max_concurrent": 2},
+        "history": {"environment": history_mode, "ceiling": history_ceiling, "max_concurrent": 2},
+    }
+    if include_sandbox:
+        expected["sandbox"] = {"environment": "test", "ceiling": "read", "max_concurrent": 1}
+    if centers != expected:
+        raise ValueError("runtime center policy does not match the approved release")
+
+
 def verify_service(release, expected_package, unit, port, schema, history_mode, history_ceiling,
-                   oauth_mode, database_id):
+                   oauth_mode, database_id, include_sandbox=False):
     if sys.platform != "linux" or not expected_package.is_absolute() or ".." in expected_package.parts:
         raise ValueError("service check requires Linux and the expected absolute import path")
     pid, invocation = unit_identity(unit)
@@ -80,13 +91,7 @@ def verify_service(release, expected_package, unit, port, schema, history_mode, 
     }
     if not isinstance(info, dict) or any(info.get(key) != value for key, value in expected.items()):
         raise ValueError("running service identity or HA readiness does not match release")
-    centers = info.get("centers")
-    if (not isinstance(centers, dict)
-            or centers.get("production") != {"environment": "production", "ceiling": "write", "max_concurrent": 2}
-            or centers.get("history") != {"environment": history_mode, "ceiling": history_ceiling,
-                                          "max_concurrent": 2}
-            or centers.keys() - {"production", "history"}):
-        raise ValueError("runtime center policy is not the approved two-center policy")
+    check_centers(info.get("centers"), history_mode, history_ceiling, include_sandbox)
     runtime = process / "root" / expected_package.relative_to("/")
     differences = verify(release, runtime)
     if (pid, invocation) != unit_identity(unit) or namespace != os.readlink(process / "ns/mnt"):
@@ -104,6 +109,7 @@ def main() -> int:
     parser.add_argument("--schema", choices=("mcp_live", "mcp_verify"))
     parser.add_argument("--history-mode", choices=("historical", "active_legacy"))
     parser.add_argument("--history-ceiling", choices=("read", "write"))
+    parser.add_argument("--with-readonly-sandbox", action="store_true")
     parser.add_argument("--oauth-mode", choices=("fixed", "fixed+dcr"))
     parser.add_argument("--database-id", help="approved shared cluster/database/schema fingerprint")
     args = parser.parse_args()
@@ -115,7 +121,7 @@ def main() -> int:
         if args.unit:
             differences = verify_service(SOURCE, args.expected_package, args.unit, args.port,
                                          args.schema, args.history_mode, args.history_ceiling,
-                                         args.oauth_mode, args.database_id)
+                                         args.oauth_mode, args.database_id, args.with_readonly_sandbox)
         else:
             differences = verify(SOURCE, args.preflight_package)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:

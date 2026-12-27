@@ -44,7 +44,7 @@ codex mcp login kingdee
 
 - [多中心与授权管理](docs/multi-center.md)：追加绑定、切换默认中心、调整角色和撤销授权。
 - [工作流操作](docs/workflow.md)：写入时明确操作对象，结果不明先回查，禁止自动重放。
-- 只读、可写和历史中心的实际工具范围以 `tools/list` 为准。新绑定默认申请 `write`，受中心上限、管理员设置和 ERP 权限共同约束。历史中心只读；测试中心须显式授权。多中心写操作必须指定 `data_center`。
+- 正式中心与在用旧账套（`active_legacy`）首次绑定默认 `write`，受中心上限、管理员设置和 ERP 权限共同约束。个人 `read` 限制在重绑后保留。归档中心（`historical`）只读；测试中心须显式授权。多中心写操作必须指定 `data_center`。
 - 多中心模式不依赖手工 Bearer 映射或 Cloudflare。仓库保留单中心兼容代码；旧版 `scripts/install_systemd_service.sh` **不能用于 OAuth 部署**。
 
 ## 开发与验证

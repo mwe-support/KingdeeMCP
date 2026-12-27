@@ -14,6 +14,23 @@ gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 
 
+def test_sandbox_is_explicit_and_read_only():
+    centers = {
+        "production": {"environment": "production", "ceiling": "write", "max_concurrent": 2},
+        "history": {"environment": "active_legacy", "ceiling": "write", "max_concurrent": 2},
+    }
+    gate.check_centers(centers, "active_legacy", "write", False)
+    with pytest.raises(ValueError):
+        gate.check_centers(centers, "active_legacy", "write", True)
+    centers["sandbox"] = {"environment": "test", "ceiling": "read", "max_concurrent": 1}
+    gate.check_centers(centers, "active_legacy", "write", True)
+    with pytest.raises(ValueError):
+        gate.check_centers(centers, "active_legacy", "write", False)
+    centers["sandbox"]["ceiling"] = "write"
+    with pytest.raises(ValueError):
+        gate.check_centers(centers, "active_legacy", "write", True)
+
+
 def test_matches_release_and_rejects_stale_overlay(tmp_path):
     runtime = tmp_path / "kingdee_mcp"
     shutil.copytree(gate.SOURCE, runtime, ignore=shutil.ignore_patterns("__pycache__"))
