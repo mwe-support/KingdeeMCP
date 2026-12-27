@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import os
 import sqlite3
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -127,6 +128,41 @@ def test_readiness_proves_unique_claim_and_rolls_it_back(pool, monkeypatch):
         with pool.connection() as db:
             db.execute("ALTER TABLE claims ADD PRIMARY KEY(ref)")
     assert ha_store.ready() == identity
+
+
+def test_readiness_requires_cooldown_timestamp_permission(pool, monkeypatch):
+    from uuid import uuid4
+    from psycopg import sql
+
+    role = "ci_claims_" + uuid4().hex
+    name = sql.Identifier(role)
+    monkeypatch.setattr(ha_store, "_DATABASE", "kingdee_ci")
+    monkeypatch.setattr(ha_store, "_ROLE", role)
+    connect = ha_store.connect
+
+    @contextmanager
+    def limited_connection():
+        with connect() as db:
+            db.conn.execute(sql.SQL("SET LOCAL ROLE {}").format(name))
+            yield db
+
+    monkeypatch.setattr(ha_store, "connect", limited_connection)
+    with pool.connection() as db:
+        db.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(name))
+        db.execute(sql.SQL("GRANT USAGE ON SCHEMA mcp_verify, staff_sync TO {}").format(name))
+        db.execute(sql.SQL("GRANT SELECT ON schema_info, staff_sync.schedule, staff_sync.denied TO {}").format(name))
+        db.execute(sql.SQL("GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO {}").format(name))
+        db.execute(sql.SQL("GRANT INSERT(ref,created), SELECT(ref) ON claims TO {}").format(name))
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            ha_store.ready()
+        with pool.connection() as db:
+            db.execute(sql.SQL("GRANT SELECT(created) ON claims TO {}").format(name))
+        assert ha_store.ready()
+    finally:
+        with pool.connection() as db:
+            db.execute(sql.SQL("DROP OWNED BY {}").format(name))
+            db.execute(sql.SQL("DROP ROLE {}").format(name))
 
 
 def test_fixed_grant_rotates_across_shared_database_and_rechecks_history():

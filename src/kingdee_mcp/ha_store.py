@@ -137,6 +137,8 @@ def ready():
             first = db.execute("INSERT INTO claims(ref,created) VALUES(?,?) ON CONFLICT(ref) DO NOTHING", args)
             if first.rowcount != 1:
                 return None
+            if db.execute("SELECT ref,created FROM claims WHERE ref=?", (ref,)).fetchone() != args:
+                return None
             duplicate = db.execute("INSERT INTO claims(ref,created) VALUES(?,?) ON CONFLICT(ref) DO NOTHING", args)
             if duplicate.rowcount != 0:
                 return None
