@@ -3,7 +3,7 @@
 适用于 Linux 服务器 的 kingdee-mcp-new.service。旧服务不读取这些配置。
 项目根目录 /public/KingdeeMCP-New/app。MCP 地址、Casdoor issuer、PKCE 和回调地址不变。
 
-下文的数据库路径和管理命令适用于 SQLite 单实例。共享 PostgreSQL 单活主备见 [HA 发版与防覆盖校验](ha-release.md)。
+下文的数据库路径和管理命令适用于 SQLite 单实例。共享 PostgreSQL 双节点见 [HA 发版与防覆盖校验](ha-release.md)。
 
 ## 路径和权限
 
@@ -15,7 +15,7 @@
 
 ## 配置中心
 
-production 使用现有独立应用。`history` 声明为 `historical` 时强制只读。在用旧账套只能在明确授权后声明为 `active_legacy`，仍受中心上限、绑定角色和 ERP 权限约束。`sandbox` 仅测试且不能设为默认。未启用中心不读凭据。
+production 使用现有独立应用。`history` 声明为 `historical` 时强制只读。对于 `active_legacy` 在用旧账套，允许写入必须同时满足写上限、管理员对当前绑定版本的显式授权及 ERP 原生权限。新绑定或重新绑定初始只读。`sandbox` 仅测试且不能设为默认。未启用中心不读凭据。
 编辑测试凭据：sudoedit /etc/kingdee-mcp-new/centers/sandbox.env。
 使用独立的 KINGDEE_ACCT_ID、KINGDEE_APP_ID、KINGDEE_APP_SEC。保留现有 HTTPS 地址、LCID 和 TTL。
 仅填写不会启用。验收后由管理员在 systemd drop-in 的 [Service] 中加入对应项，例如：

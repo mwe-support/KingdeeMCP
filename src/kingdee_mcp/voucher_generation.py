@@ -7,7 +7,7 @@ import json
 import os
 import secrets
 import sqlite3
-from . import ha_store
+from . import ha_store, query_policy
 import time
 from contextlib import closing
 from pathlib import Path
@@ -270,13 +270,21 @@ class VoucherTool:
 
     async def run(self, args, context):
         dry = args.get("dry_run", True)
+        caller_grant = context.grant
+        grant = ("dcr", caller_grant.client, caller_grant.family, caller_grant.binding) if caller_grant else (
+            "bearer", query_policy.scope.get())
+        require(grant[-1], "需要可核验的客户端授权")
+        owner = (grant, context.operator, context.kingdee_username, context.expected_user_id,
+                 context.binding_version, context.center_id, self.client.config.acct_id)
         proof = None
         if not dry:
-            proof = self.tokens.pop(args["confirmation_code"], None)
-            require(proof and proof[0] > time.monotonic(), "确认码失效，请重新预检")
-        uid = number(await self.client.current_user_id(context))
+            code = args["confirmation_code"]
+            proof = self.tokens.get(code)
+            require(proof and proof[0] > time.monotonic() and proof[1] == owner, "确认码失效，请重新预检")
+            del self.tokens[code]
         async with self.client._semaphore():
-            cookie = await self.client.cookie_header(context)
+            cookie, uid = await self.client.cookie_identity(context)
+            uid = number(uid)
             async with httpx.AsyncClient(timeout=self.client.timeout, trust_env=False, follow_redirects=False,
                                          headers={"Cookie": cookie},
                                          transport=ha_transport.transport(retries=0)) as http:
@@ -295,9 +303,9 @@ class VoucherTool:
                     self.tokens = {k: v for k, v in self.tokens.items() if v[0] > time.monotonic()}
                     require(len(self.tokens) < 1024, "待确认批次过多，请稍后预检")
                     token = secrets.token_urlsafe(32)
-                    self.tokens[token] = (time.monotonic()+_TTL, snapshot)
+                    self.tokens[token] = (time.monotonic()+_TTL, owner, snapshot)
                     return dict(result, confirmation_code=token, expires_in=_TTL)
-                require(proof[1] == snapshot, "身份、单据或模板与预检不一致")
+                require(proof[2] == snapshot, "身份、单据或模板与预检不一致")
                 dialog = await job.prepare()
                 # Revalidate after the ERP dialog has been prepared, before either write.
                 final = Generation(self.client, context, http, uid)

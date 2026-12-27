@@ -10,6 +10,7 @@ from . import metrics, ha_store
 
 lane = ContextVar("work_class", default="read")
 guard = ContextVar("write_guard", default=None)
+WRITE_LOCK = 22611229
 
 
 def category(name, args, mutation):
@@ -108,7 +109,7 @@ def write_guard():
         return
     with ha_store.connect() as db:
         db.execute("SET LOCAL idle_in_transaction_session_timeout='75s'")
-        if not db.execute("SELECT pg_try_advisory_xact_lock(22611229) AND NOT pg_is_in_recovery()").fetchone()[0]:
+        if not db.execute("SELECT pg_try_advisory_xact_lock(?) AND NOT pg_is_in_recovery()", (WRITE_LOCK,)).fetchone()[0]:
             raise GuardBusy()
         token = guard.set(db)
         try:
@@ -120,7 +121,10 @@ def write_guard():
 def check_write_link():
     if lane.get() == "write" and ha_store.enabled():
         db = guard.get()
-        if db is None or not db.execute("SELECT NOT pg_is_in_recovery()").fetchone()[0]:
+        if db is None or not db.execute("""SELECT NOT pg_is_in_recovery() AND EXISTS (
+              SELECT 1 FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()
+              AND classid=0 AND objid=? AND objsubid=1 AND mode='ExclusiveLock' AND granted
+            )""", (WRITE_LOCK,)).fetchone()[0]:
             raise RuntimeError("Write coordination unavailable")
 
 

@@ -104,6 +104,19 @@ def check_denied(digest):
     if row is None or not row[1] or not row[2] or (not row[0] and os.environ['MWE_PG_SCHEMA']=='mcp_live'):
         raise ValueError('staff status denied or missing')
 
+def ready():
+    schema = os.environ.get("MWE_PG_SCHEMA")
+    if not enabled() or schema not in {"mcp_live", "mcp_verify"}:
+        return False
+    with connect() as db:
+        row = db.execute("""SELECT current_database(),current_user,current_schema(),
+               NOT pg_is_in_recovery() AND current_setting('transaction_read_only')='off',
+               (SELECT version FROM schema_info WHERE id=1), enabled, last_ok IS NOT NULL
+               FROM staff_sync.schedule WHERE id=1""").fetchone()
+        db.execute("SELECT subject_hash FROM staff_sync.denied LIMIT 0")
+    return bool(row and row[:5] == ("kingdee_mcp", "mcp_app", schema, True, 2)
+                and row[5] and row[6])
+
 def validate(kind):
     with connect() as db:
         if db.execute("SELECT version FROM schema_info WHERE id=1").fetchone() != (2,):

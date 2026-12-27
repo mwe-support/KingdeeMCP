@@ -1,3 +1,4 @@
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -19,7 +20,8 @@ async def test_requires_write_role_before_looking_up_erp():
 
 
 @pytest.mark.asyncio
-async def test_confirmation_consumed_when_submit_result_unknown(monkeypatch):
+@pytest.mark.parametrize("dynamic", [True, False])
+async def test_confirmation_consumed_when_submit_result_unknown(monkeypatch, dynamic):
     from contextlib import asynccontextmanager
 
     calls = []
@@ -50,26 +52,37 @@ async def test_confirmation_consumed_when_submit_result_unknown(monkeypatch):
     async def empty(*args, **kwargs):
         yield
 
-    async def uid(context):
-        return 123
-
-    async def cookie(context):
-        return "synthetic"
+    async def cookie_identity(context):
+        return "synthetic", 123
 
     monkeypatch.setattr(vouchers, "Generation", Job)
     monkeypatch.setattr(vouchers, "claimed", lambda *args: False)
     monkeypatch.setattr(vouchers, "reserve", lambda *args: calls.append("durable-claim"))
     monkeypatch.setattr(vouchers.ha_transport, "transport", lambda **kwargs: None)
     monkeypatch.setattr(vouchers.httpx, "AsyncClient", empty)
-    client = SimpleNamespace(current_user_id=uid, cookie_header=cookie, _semaphore=empty,
+    client = SimpleNamespace(cookie_identity=cookie_identity, _semaphore=empty,
                              timeout=1, config=SimpleNamespace(acct_id="fixture"))
     tool = vouchers.VoucherTool(client)
     ctx = OperatorContext("writer", "fixture", frozenset({"write"}))
+    grant = SimpleNamespace(client="client", family="family-a", binding="scope-a")
+    if dynamic:
+        ctx = replace(ctx, grant=grant)
+    else:
+        monkeypatch.setattr(vouchers.query_policy, "scope", SimpleNamespace(get=lambda: "fixed-token-a"))
     args = {"form_id": "AR_RECEIVEBILL", "bill_numbers": ["TEST-1"],
             "period": "2026.12", "scheme_name": "Fixture"}
     preview = await tool(args, ctx)
     assert preview["outcome"] == "preflight" and calls == []
     submit = {**args, "dry_run": False, "confirmation_code": preview["confirmation_code"]}
+    if dynamic:
+        wrong = replace(ctx, grant=SimpleNamespace(client="client", family="family-b", binding=grant.binding))
+    else:
+        wrong = ctx
+        monkeypatch.setattr(vouchers.query_policy, "scope", SimpleNamespace(get=lambda: "fixed-token-b"))
+    assert (await tool(submit, wrong))["outcome"] == "not_executed"
+    assert calls == []
+    if not dynamic:
+        monkeypatch.setattr(vouchers.query_policy, "scope", SimpleNamespace(get=lambda: "fixed-token-a"))
     result = await tool(submit, ctx)
     assert result["outcome"] == "unknown" and result["retry_write"] is False
     replay = await tool(submit, ctx)

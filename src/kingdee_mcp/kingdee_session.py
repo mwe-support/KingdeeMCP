@@ -108,6 +108,10 @@ class KingdeeSessionManager:
     async def get_cookie_header(self, kingdee_username: str) -> str:
         return (await self._get_entry(self._key(kingdee_username))).cookie_header
 
+    async def cookie_identity(self, kingdee_username: str) -> tuple[str, int]:
+        entry = await self._get_entry(self._key(kingdee_username))
+        return entry.cookie_header, entry.user_id
+
     async def get_user_id(self, kingdee_username: str) -> int:
         user_id = (await self._get_entry(self._key(kingdee_username))).user_id
         if user_id <= 0:

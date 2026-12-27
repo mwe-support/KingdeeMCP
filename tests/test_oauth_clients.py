@@ -381,6 +381,32 @@ def change(store, action):
         store.update_account("employee","production","rebind",1,"shared",123 if action=="version" else 456)
 
 
+def test_consents_to_admin_managed_binding_even_when_not_editable(multi):
+    from dataclasses import replace
+
+    flow = multi.binding
+    center = flow.store.centers["production"]
+    flow.store.centers["production"] = replace(center, self_binding=False)
+    original = flow.handle
+    pages = []
+
+    def observe(method, path, *args):
+        result = original(method, path, *args)
+        if method == "GET" and path == ACCOUNT:
+            pages.append(result[2])
+        return result
+
+    flow.handle = observe
+    client = register(flow)
+    code = consent(flow, client)
+    assert len(pages) == 1
+    assert "(production)" in pages[0] and "<bdi>shared</bdi> · 可读写" in pages[0]
+    assert "由管理员维护" in pages[0] and 'value="rebind"' not in pages[0]
+    status, pair = redeem(flow, code)
+    assert status == 200
+    assert flow.clients.authenticate(pair["access_token"]).allowed_tools >= {"write"}
+
+
 @pytest.mark.parametrize("action",["add","rebind","version","upgrade","downgrade"])
 @pytest.mark.parametrize("stage",["consent","exchange"])
 def test_permission_snapshot(multi, action, stage):

@@ -129,6 +129,19 @@ class KingdeeWebAPIClient:
             await self.current_user_id(context)
         return cookie
 
+    async def cookie_identity(self, context: OperatorContext) -> tuple[str, int]:
+        """Get the exact cookie and authenticated UID under the caller's ERP slot."""
+        if self.budget:
+            await self._verify_actor(context)
+            entry = await self._session_manager.verified_entry(context)
+            await self._verify_actor(context)
+            cookie, uid = entry.cookie_header, entry.user_id
+        else:
+            cookie, uid = await self._session_manager.cookie_identity(context.kingdee_username)
+        if not cookie or uid <= 0 or (context.expected_user_id and uid != context.expected_user_id):
+            raise PermissionError("ERP cookie identity could not be verified")
+        return cookie, uid
+
     async def refresh_cookie_header(self, context: OperatorContext, expired_cookie=None) -> str:
         if self.budget:
             await self._verify_actor(context)

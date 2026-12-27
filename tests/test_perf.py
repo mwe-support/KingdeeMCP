@@ -90,7 +90,7 @@ def test_reads():
 def test_cross_guard(monkeypatch):
     @contextmanager
     def connect():
-        yield NS(execute=lambda sql:NS(fetchone=lambda:(False,)))
+        yield NS(execute=lambda sql, *args:NS(fetchone=lambda:(False,)))
     monkeypatch.setattr(d.ha_store,'enabled',lambda:True)
     monkeypatch.setattr(d.ha_store,'connect',connect)
     async def no(*a):raise AssertionError()

@@ -1,4 +1,5 @@
 # Isolated Kingdee MCP. Never forward ERP browser cookies to the MCP transport.
+location = /__kingdee_ha_ready { return 404; }
 location = /mcp {
     client_max_body_size 1m;
     proxy_set_header Host erp.example.com;

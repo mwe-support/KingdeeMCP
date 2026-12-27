@@ -71,7 +71,7 @@ def layout(title, content, message="", error=False):
     <span>MWE SSO · 钉钉已验证</span></nav></header><main><h1>{title}</h1>{notice}{content}</main></body></html>"""
 
 
-def render(screen, centers, preferred, csrf):
+def render(screen, centers, preferred, csrf, *, choices=None):
     hidden = f'<input type="hidden" name="csrf" value="{csrf}">'
     def button(action, title, style=""):
         return f'<button class="{style}" name="action" value="{action}">{title}</button>'
@@ -85,37 +85,48 @@ def render(screen, centers, preferred, csrf):
                      "production": "正式中心", "test": "测试环境"}[item["environment"]]
             style = "test" if test else "history" if item["environment"] in {"historical", "active_legacy"} else ""
             tag = f'<span class="tag {style}">{label}</span>'
-            if key == preferred and bound and item["editable"]:
+            if key == preferred and item["accessible"]:
                 tag += '<span class="tag">默认查询</span>'
             name = escape(item["name"])
             user = escape(item["username"])
             role = "可读写" if item["role"] == "write" else "只读"
             status = "已绑定" if bound else "未绑定"
-            if not item["editable"]:
+            if bound and not item["accessible"]:
                 status = "不可用"
             actions = ""
-            if not item["editable"]:
-                info = "暂不可用，请联系管理员"
-            elif bound:
+            if item["accessible"]:
                 info = f'金蝶账号：<bdi>{user}</bdi>　·　{role}'
-                if not test and key != preferred:
-                    actions += button("default", "设为默认")
-                actions += button("rebind", "重新绑定") + button("remove", "解除绑定", "danger")
+                if not item["editable"]:
+                    info += "　·　由管理员维护"
+            elif not item["editable"]:
+                info = "暂不可用，请联系管理员"
             else:
                 info = f"绑定后权限：{role}"
-                actions = button("add", "绑定账号", "primary")
+            if item["editable"]:
+                if item["accessible"]:
+                    if not test and key != preferred:
+                        actions += button("default", "设为默认")
+                    actions += button("rebind", "重新绑定") + button("remove", "解除绑定", "danger")
+                elif not bound:
+                    actions = button("add", "绑定账号", "primary")
             if actions:
                 actions = f"""<form class="actions" method="post" action="{ACCOUNT}">{hidden}
                 <input type="hidden" name="center" value="{escape(key)}">
                 <input type="hidden" name="version" value="{item['version']}">{actions}</form>"""
             blocks.append(f"""<article><div class="title"><h2>{name}</h2>{tag}
-                <span class="status {'' if bound and item['editable'] else 'pending'}">{status}</span></div>
+                <span class="status {'' if item['accessible'] else 'pending'}">{status}</span></div>
                 <p class="muted">{info}</p>{actions}</article>""")
         content = "".join(blocks) or "<p>暂无可绑定的数据中心。</p>"
         if screen.login:
             callback = escape(screen.login.request.redirect, quote=True)
-            content = f"""<section class="client">继续后，以下已绑定账号将授权给本次登录的客户端。
-                <p class="callback">回调地址：<bdi>{callback}</bdi></p></section>""" + content
+            entries = []
+            for key, actor in sorted((choices or {}).items()):
+                role = "可读写" if "write" in actor.allowed_tools else "只读"
+                entries.append(f"<li>{escape(centers[key]['name'])} ({escape(key)}) · "
+                               f"<bdi>{escape(actor.kingdee_username)}</bdi> · {role}</li>")
+            grant_list = "<ul>" + "".join(entries) + "</ul>" if entries and screen.stamp else ""
+            content = f"""<section class="client">本次客户端授权范围
+                <p class="callback">回调地址：<bdi>{callback}</bdi></p>{grant_list}</section>""" + content
             if not screen.stamp:
                 content += '<p class="muted">请至少绑定一个非测试数据中心。</p>'
             content += f"""<form class="actions authorize" method="post" action="{ACCOUNT}">{hidden}
@@ -152,8 +163,9 @@ class AccountFlow:
     def __init__(self, flow):
         self.flow, self.store = flow, flow.store
 
-    def authorization_stamp(self, login):
-        choices = self.store.contexts(login.subject)
+    def authorization_stamp(self, login, *, choices=None):
+        if choices is None:
+            choices = self.store.contexts(login.subject)
         if not choices.keys() & {"production", "history"}:
             return ""
         ctx = self.store.select(login.subject, choices=choices)
@@ -229,18 +241,21 @@ class AccountFlow:
                 if not item or item[0] <= time.monotonic() or item[1] != "account":
                     return self.flow.start_oauth(None, audit, Screen())
                 _, _, csrf, screen = item
-                visible = self.store.visible(screen.subject)
+                choices = None
                 if screen.login and screen.action == "list":
-                    if self.authorization_stamp(screen.login) != screen.stamp:
+                    choices = self.store.contexts(screen.subject)
+                    if self.authorization_stamp(screen.login, choices=choices) != screen.stamp:
                         raise AuthError()
                     audit.redirect = screen.login.request.redirect
+                visible = self.store.visible(screen.subject, choices=choices)
                 audit.flow_id = screen.flow_id
                 audit.identify(screen.subject)
                 audit.outcome = Outcome.MANAGE
                 if screen.center:
                     self.check(visible, screen.center, screen.version)
                     audit.center_id = screen.center
-                return 200, cookie.value, render(screen, visible, self.store.preferred(screen.subject), csrf)
+                return 200, cookie.value, render(screen, visible, self.store.preferred(screen.subject), csrf,
+                                                 choices=choices)
             if (method != "POST" or headers.get("Origin") != ORIGIN or
                     headers.get("Content-Type","").split(";")[0] != "application/x-www-form-urlencoded"):
                 raise Rejected("来源无效。", Outcome.BAD_ORIGIN)

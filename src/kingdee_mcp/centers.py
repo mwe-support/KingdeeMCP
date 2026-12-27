@@ -182,8 +182,11 @@ class CenterBindings:
         if ha_store.enabled():
             ha_store.validate("bindings")
             with self.connect() as conn:
+                if self._active_history():
+                    conn.execute("BEGIN IMMEDIATE")
                 if conn.execute("SELECT 1 FROM bindings WHERE issuer<>? LIMIT 1",(issuer,)).fetchone():
                     raise RuntimeError("Mismatched issuer")
+                self._normalize_legacy_roles(conn)
             return
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -201,6 +204,7 @@ class CenterBindings:
             if version == 2:
                 if db.execute("SELECT DISTINCT issuer FROM bindings WHERE issuer<>?", (issuer,)).fetchone():
                     raise RuntimeError("unexpected binding issuer")
+                self._normalize_legacy_roles(db)
                 return
             legacy = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bindings'").fetchone()
             if legacy:
@@ -228,6 +232,23 @@ class CenterBindings:
                 db.execute("DROP TABLE legacy_bindings")
             db.execute("PRAGMA user_version=2")
 
+    def _active_history(self):
+        center = self.centers.get("history")
+        return center is not None and center.environment == "active_legacy"
+
+    def _normalize_legacy_roles(self, db):
+        if not self._active_history():
+            return
+        # Only a recorded administrator decision for the current generation is
+        # evidence of a write grant. The old default was stored, not effective.
+        db.execute("""UPDATE bindings SET profile='read',binding_version=binding_version+1
+            WHERE issuer=? AND center_id='history' AND profile='write' AND NOT EXISTS(
+                SELECT 1 FROM permission_changes p WHERE p.issuer=bindings.issuer
+                  AND p.subject=bindings.subject AND p.center_id=bindings.center_id
+                  AND p.version=bindings.binding_version AND p.new_role='write')""", (self.issuer,))
+        db.execute("""UPDATE released_bindings SET profile='read',version=version+1
+            WHERE issuer=? AND center_id='history' AND profile='write'""", (self.issuer,))
+
     def connect(self):
         return ha_store.connect() if ha_store.enabled() else sqlite3.connect(self.filename, timeout=2)
 
@@ -239,8 +260,10 @@ class CenterBindings:
             WHERE issuer=? AND subject=? AND center_id=? AND account=?""",
             (self.issuer, subject, key, self.centers[key].config.acct_id)).fetchone()
 
-    def visible(self, subject):
+    def visible(self, subject, *, choices=None):
         check_staff_access(subject)
+        if choices is None:
+            choices = self.contexts(subject)
         with self.connect() as db:
             rows = db.execute("""SELECT center_id, account, username, enabled, binding_version, profile
                 FROM bindings WHERE issuer=? AND subject=?""", (self.issuer, subject)).fetchall()
@@ -251,18 +274,24 @@ class CenterBindings:
                 grant = self.test_grant(db, subject, key) if center.environment == "test" else None
                 if center.environment == "test" and not grant:
                     continue
-                account, user, enabled, version, profile = existing.get(key, (None, "", 1, 0, "write"))
-                if not version:
+                default = "read" if key == "history" else "write"
+                account, user, enabled, version, profile = existing.get(key, (None, "", 1, 0, default))
+                if not version and key != "history":
                     prior = db.execute("""SELECT profile FROM released_bindings WHERE
                         issuer=? AND subject=? AND center_id=?""", (self.issuer, subject, key)).fetchone()
                     if prior:
                         profile = prior[0]
                 editable = bool(enabled and (center.self_binding or grant) and
                                 (not version or account == center.config.acct_id))
-                if not version and not editable:
+                access = choices.get(key)
+                if not version and not editable and not access:
                     continue
+                if access:
+                    user, version = access.kingdee_username, access.binding_version
+                    profile = "write" if "write" in access.allowed_tools else "read"
                 result[key] = dict(name=center.name, environment=center.environment, username=user,
                                    editable=editable, version=version, grant_name=grant[0] if grant else "",
+                                   accessible=access is not None,
                                    role=effective_profile(profile, center))
             return result
 
@@ -296,16 +325,19 @@ class CenterBindings:
                 raise AuthError("self binding disabled")
             if action == "remove":
                 db.execute("INSERT OR REPLACE INTO released_bindings VALUES(?,?,?,?,?)",
-                           (*pk, row[3], version + 1))
+                           (*pk, "read" if key == "history" else row[3], version + 1))
                 db.execute("DELETE FROM bindings WHERE issuer=? AND subject=? AND center_id=?", pk)
                 db.execute("DELETE FROM preferences WHERE issuer=? AND subject=? AND center_id=?", pk)
             elif action == "rebind":
-                db.execute("""UPDATE bindings SET username=?,uid=?,verified_at=?,binding_version=binding_version+1
-                    WHERE issuer=? AND subject=? AND center_id=?""", (username, uid, now, *pk))
+                db.execute("""UPDATE bindings SET username=?,uid=?,verified_at=?,profile=?,binding_version=binding_version+1
+                    WHERE issuer=? AND subject=? AND center_id=?""",
+                           (username, uid, now, "read" if key == "history" else row[3], *pk))
             else:
                 prior = db.execute("""SELECT profile,version FROM released_bindings
                     WHERE issuer=? AND subject=? AND center_id=?""", pk).fetchone()
                 role, generation = prior or ("write", 0)
+                if key == "history":
+                    role = "read"
                 db.execute("""INSERT INTO bindings(issuer,subject,center_id,account,username,uid,created,
                     verified_at,profile,binding_version) VALUES(?,?,?,?,?,?,?,?,?,?)""",
                     (*pk, account, username, uid, now, now, role, generation+1))
@@ -323,16 +355,19 @@ class CenterBindings:
         check_staff_access(subject)
         with self.connect() as db:
             rows = db.execute("""SELECT b.center_id,b.account,b.username,b.uid,b.profile,b.binding_version,
-                              g.uid IS NOT NULL FROM bindings b LEFT JOIN test_grants g
+                              g.uid IS NOT NULL, EXISTS (SELECT 1 FROM permission_changes p
+                                  WHERE p.issuer=b.issuer AND p.subject=b.subject AND p.center_id=b.center_id
+                                    AND p.version=b.binding_version AND p.new_role='write')
+                              FROM bindings b LEFT JOIN test_grants g
                               ON (b.issuer,b.subject,b.center_id,b.account,b.username,b.uid)=
                                  (g.issuer,g.subject,g.center_id,g.account,g.username,g.uid)
                               WHERE b.issuer=? AND b.subject=? AND b.enabled=1""", (self.issuer, subject)).fetchall()
         result = {}
-        for key, account, username, uid, role, version, granted in rows:
+        for key, account, username, uid, role, version, granted, approved in rows:
             center = self.centers.get(key)
             if not center or account != center.config.acct_id or (center.environment == "test" and not granted):
                 continue
-            role = effective_profile(role, center)
+            role = effective_profile("read" if key == "history" and not approved else role, center)
             result[key] = OperatorContext(subject, username, frozenset({"kingdee_whoami", role}),
                                           expected_user_id=uid, center_id=key, binding_version=version)
         return result
@@ -384,9 +419,14 @@ class CenterBindings:
                 raise ValueError("binding missing or version changed")
             if role != "disabled":
                 center = self.centers.get(center_id)
-                if not center or center.config.acct_id != row[3] or (role == "write" and center.ceiling != "write"):
+                if not center or center.config.acct_id != row[3] or (role == "write" and (
+                        center.ceiling != "write" or center.environment == "historical")):
                     raise ValueError("center unavailable, stale or read-only")
             old = row[0] if row[1] else "disabled"
+            if center_id == "history" and old == "write" and not db.execute("""
+                    SELECT 1 FROM permission_changes WHERE issuer=? AND subject=? AND center_id=?
+                    AND version=? AND new_role='write'""", (*key, version)).fetchone():
+                old = "read"
             if old == role:
                 return version
             db.execute("""UPDATE bindings SET enabled=?,profile=?,binding_version=binding_version+1

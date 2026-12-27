@@ -37,7 +37,7 @@ KingdeeMCP.
 - Run the non-production suite in a clean environment:
   PYTHONPATH=src python -m pytest -q --ignore=tests/e2e tests
 - See docs/ha-release.md for shared PostgreSQL state and rolling release
-  checks. Keep the service single-active, retain shared write guards and
+  checks. Verify the actual load balancer mode, retain shared write guards and
   claims, and verify the effective runtime package against the release;
   an old systemd bind mount can mask a new checkout.
 - Run HA lock and revocation tests only against disposable PostgreSQL with

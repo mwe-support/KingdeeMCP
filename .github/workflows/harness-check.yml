@@ -7,6 +7,8 @@ on:
       - 'harness/**'
       - 'tests/**/*.py'
       - 'scripts/check_ha_release.py'
+      - 'docs/ha-release.md'
+      - 'deploy/kingdee-new.inc'
       - 'deploy/systemd/**'
       - 'pyproject.toml'
       - '.github/workflows/harness-check.yml'

@@ -484,6 +484,9 @@ class BindingFlow:
             ctx = self.auth.authenticate("Bearer " + tokens["access_token"])
             if not ctx.kingdee_username and not (self.centers and self.store.contexts(ctx.operator)):
                 return 400, {"error": "invalid_grant"}
+            if q["grant_type"] == "authorization_code" and self.accounts and (
+                    ctx.operator != login.subject or self.accounts.authorization_stamp(login) != login.approved):
+                return 400, {"error": "invalid_grant"}
             result = {k: tokens[k] for k in ("access_token", "refresh_token", "scope", "expires_in") if k in tokens}
             result["token_type"] = "Bearer"
             if q["grant_type"] == "authorization_code" and "expires_in" in result:

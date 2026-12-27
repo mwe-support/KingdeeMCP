@@ -1,6 +1,8 @@
 import importlib.util
 import shutil
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -29,3 +31,89 @@ def test_rejects_missing_runtime_and_legacy_release(tmp_path):
         gate.verify(gate.SOURCE, tmp_path / "missing")
     with pytest.raises(ValueError, match="does not contain"):
         gate.verify(tmp_path, tmp_path)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux process mount namespace")
+def test_runtime_gate_rejects_changed_invocation_and_stale_source(tmp_path, monkeypatch):
+    import os
+
+    pid = os.getpid()
+    invocation = "f" * 32
+    runtime = tmp_path / "kingdee_mcp"
+    shutil.copytree(gate.SOURCE, runtime, ignore=shutil.ignore_patterns("__pycache__"))
+    info = {
+        "ok": True, "store": "postgres", "schema": "mcp_verify", "schema_version": 2,
+        "primary": True, "directory_ready": True, "direct_erp": True, "write_guard": True,
+        "pid": pid, "invocation": invocation, "mount_namespace": os.readlink("/proc/self/ns/mnt"),
+        "package": str(runtime), "build_id": gate.build_id(gate.source_hashes(runtime)),
+        "centers": {
+            "production": {"environment": "production", "ceiling": "write", "max_concurrent": 2},
+            "history": {"environment": "active_legacy", "ceiling": "write", "max_concurrent": 2},
+        },
+    }
+    monkeypatch.setattr(gate, "unit_identity", lambda unit: (pid, invocation))
+    monkeypatch.setattr(gate, "probe", lambda port: info)
+
+    def check():
+        return gate.verify_service(gate.SOURCE, runtime, "fake.service", 18299,
+                                   "mcp_verify", "active_legacy", "write")
+
+    assert check() == []
+    for key, invalid in (("pid", pid + 1), ("invocation", "stale"), ("mount_namespace", "mnt:[0]"),
+                         ("package", "/incorrect/package"), ("build_id", "older"),
+                         ("store", "sqlite"), ("directory_ready", False)):
+        original = info[key]
+        info[key] = invalid
+        with pytest.raises(ValueError, match="identity or HA readiness"):
+            check()
+        info[key] = original
+    (runtime / "mcp_lite.py").write_text("# old mount", encoding="utf-8")
+    assert "different: mcp_lite.py" in check()
+    invocations = iter(((pid, invocation), (pid, "a" * 32)))
+    monkeypatch.setattr(gate, "unit_identity", lambda unit: next(invocations))
+    with pytest.raises(ValueError, match="changed during verification"):
+        check()
+
+
+def test_ha_readiness_requires_postgres_and_explicit_center_policy(monkeypatch):
+    from kingdee_mcp import ha_store, ha_transport
+    from kingdee_mcp.mcp_lite import KingdeeLiteApplication
+
+    app = SimpleNamespace(release={"build_id": "fixture"}, runtime=None, oauth=None, binding=None)
+    assert KingdeeLiteApplication.ha_readiness(app)[0] == 503
+    app.oauth, app.binding = object(), object()
+    app.runtime = SimpleNamespace(centers={
+        "production": SimpleNamespace(environment="production", ceiling="write", limit=2),
+        "history": SimpleNamespace(environment="active_legacy", ceiling="write", limit=2),
+    })
+    monkeypatch.setattr(ha_store, "enabled", lambda: True)
+    monkeypatch.setattr(ha_transport, "enabled", lambda: True)
+    monkeypatch.setattr(ha_transport, "trust", lambda: True)
+    monkeypatch.setenv("MWE_PG_SCHEMA", "mcp_verify")
+    monkeypatch.setattr(ha_store, "ready", lambda: False)
+    assert KingdeeLiteApplication.ha_readiness(app)[0] == 503
+    monkeypatch.setattr(ha_store, "ready", lambda: True)
+    status, body = KingdeeLiteApplication.ha_readiness(app)
+    assert status == 200 and body["schema_version"] == 2 and body["write_guard"]
+    del app.runtime.centers["history"]
+    assert KingdeeLiteApplication.ha_readiness(app)[0] == 503
+
+
+def test_build_identity_is_captured_before_source_is_replaced(tmp_path, monkeypatch):
+    from kingdee_mcp import release_runtime
+
+    package = tmp_path / "kingdee_mcp"
+    shutil.copytree(gate.SOURCE, package, ignore=shutil.ignore_patterns("__pycache__"))
+    monkeypatch.setattr(release_runtime, "__file__", str(package / "release_runtime.py"))
+    loaded = {
+        "kingdee_mcp": SimpleNamespace(__file__=str(package / "__init__.py")),
+        "kingdee_mcp.release_runtime": release_runtime,
+    }
+    monkeypatch.setattr(release_runtime, "sys", SimpleNamespace(platform=sys.platform, modules=loaded))
+    running = release_runtime.capture()
+    (package / "__init__.py").write_text("# replacement", encoding="utf-8")
+    assert running["build_id"] != release_runtime.capture()["build_id"]
+    assert running["package"] == str(package.resolve())
+    loaded["kingdee_mcp.split"] = SimpleNamespace(__file__=str(tmp_path / "split.py"))
+    with pytest.raises(RuntimeError, match="outside the release"):
+        release_runtime.capture()

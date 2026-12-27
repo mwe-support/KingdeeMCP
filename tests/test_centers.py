@@ -91,6 +91,40 @@ def test_migration_is_atomic_and_idempotent(tmp_path):
         store.select("one")
 
 
+def test_active_history_normalizes_implicit_roles_and_requires_approval_of_new_generation(tmp_path):
+    centers = load_centers(create_config(tmp_path), tmp_path)
+    path = tmp_path / "roles.sqlite3"
+    store = CenterBindings(path, ISSUER, centers)
+    store.add("implicit", "shared", 1, "history")
+    store.add("released", "shared", 2, "history")
+    store.add("approved", "shared", 3, "history")
+    with store.connect() as db:
+        db.execute("UPDATE bindings SET profile='write' WHERE center_id='history'")
+        db.execute("DELETE FROM bindings WHERE subject='released'")
+        db.execute("INSERT INTO released_bindings VALUES(?,?,?,?,?)", (ISSUER, "released", "history", "write", 2))
+        db.execute("""INSERT INTO permission_changes(changed,issuer,subject,center_id,old_role,new_role,version)
+                      VALUES(?,?,?,?,?,?,?)""", (1, ISSUER, "approved", "history", "read", "write", 1))
+    stale = store.select("implicit", "history")
+    assert "write" not in stale.allowed_tools
+    centers = {**centers, "history": replace(centers["history"], environment="active_legacy", ceiling="write")}
+    for _ in range(2):
+        store = CenterBindings(path, ISSUER, centers)
+        assert store.select("implicit", "history").binding_version == 2
+        assert "write" not in store.select("implicit", "history").allowed_tools
+        assert "write" in store.select("approved", "history").allowed_tools
+        with store.connect() as db:
+            assert db.execute("SELECT profile,version FROM released_bindings").fetchone() == ("read", 3)
+    with pytest.raises(AuthError):
+        store.check(stale)
+    store.add("released", "shared", 2, "history")
+    assert "write" not in store.select("released", "history").allowed_tools
+    assert store.select("released", "history").binding_version == 4
+    assert store.change_role("implicit", "history", "write", 2) == 3
+    assert "write" in store.select("implicit", "history").allowed_tools
+    store.update_account("implicit", "history", "rebind", 3, "different", 4)
+    assert "write" not in store.select("implicit", "history").allowed_tools
+
+
 def test_admin_and_targeted_writes(gateway,monkeypatch):
     db = gateway.runtime.store
     db.add("coworker", "shared", 123)

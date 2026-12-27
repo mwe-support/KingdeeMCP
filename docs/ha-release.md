@@ -1,6 +1,6 @@
-# 金蝶 MCP 单活 HA 发版
+# 金蝶 MCP 双节点 HA 发版
 
-适用于已完成 PostgreSQL 状态迁移、Casdoor 和双中心授权的 Linux 主备。MCP 仍是两台宿主机上的原生 systemd 服务，同一时刻只有一台接收业务流量。不改变 MCP URL、客户端配置、issuer、Casdoor 组织或回调。单实例部署仍可使用 SQLite。本页不是首次安装或数据库迁移脚本。
+适用于已完成 PostgreSQL 状态迁移、Casdoor 和双中心授权的 Linux 双节点负载均衡。上线前须从负载均衡配置和请求计数确认主备还是同时接流，不能从节点健康推导拓扑。不改变 MCP URL、客户端配置、issuer、Casdoor 组织或回调。单实例仍可使用 SQLite。
 
 ## 部署契约
 
@@ -8,22 +8,26 @@
 - 参考 [HA drop-in](../deploy/systemd/ha-performance.conf.example)。令 `MWE_STORE=postgres`、`MWE_ERP_DIRECT=1`，两者与多中心必须同时配置。数据库为已配置的共享主库或专用私有中继，`MWE_PG_HOST` 只接受回环、RFC 1918 或 IPv6 ULA 地址。连接固定使用 `kingdee_mcp` / `mcp_app`、端口 `15433`。该 PostgreSQL 客户端链路不启用 TLS，只能部署到受控的专用私有链路或回环中继，不得直连公网。密码仅用 systemd credential `mcp-db` 传入。
 - 正式分区为 `mcp_live`，隔离验证为 `mcp_verify`。要求已验收的 v2 分区：`schema_info`、绑定/偏好/权限变更/试点表、OAuth 客户端/授权/已用令牌表及 `claims`。目录服务需提供 `staff_sync.schedule` 和 `staff_sync.denied` 的只读访问。schema、共享数据库角色、目录权限和试点授权由运维单独维护；服务不自动迁移，也不因共享库不可用退回 SQLite。不要直接运行单实例 center-admin 模板来操作 HA 状态。
 - `MWE_ERP_CA` 指向服务可读的受信 CA。金蝶使用站点策略中的 HTTPS origin、`/k3cloud/`、HTTP/1.1，无代理继承或传输层重试。仅复用连接，每个请求仍携带独立的用户会话。若选用直连路由，运维须校验解析结果、CA、备用节点及目标账套。
-- 工具/ERP 总并发/正式中心/旧中心为 **4/3/2/2**。确认获批中心配置中两中心各为 `max_concurrent: 2`。该设置不扩大授权：`historical` 仍强制只读；只在已有明确授权且旧账套仍在运营时使用显式 `active_legacy`，照旧保留其读写上限和绑定。两段排队各 3 秒，处理器 45 秒，通常的 ERP HTTP 请求超时 30 秒。
+- 工具/ERP 总并发/正式中心/旧中心为**单节点 4/3/2/2**。两段排队各 3 秒，处理器 45 秒，通常的 ERP HTTP 请求超时 30 秒。若两端同时接流，除共享写锁外，并发预算按节点叠加；首次 OAuth 登录中间态和制证确认码只保存在本进程。主备切换后需重新登录或预检。双接流必须单独验证同一流程的节点亲和及上游总预算，否则使用主备。
+- `historical` 强制只读。明确启用在用旧账套的 `active_legacy` 和写上限后，服务在共享状态事务内将未逐绑定批准的旧 write 记录降为 read 并递增版本；解绑保留记录同样降级。只有当前绑定版本的管理员写授权才有效；新绑和重绑初始只读。升级前备份并隔离验证这一受控状态变更，不回灌旧权限。
+- HA 产物须使用不可原地改写的版本目录，源码包不含符号链接和 `.pyc`，运行时设置 `PYTHONDONTWRITEBYTECODE=1`。公开代理不转发 `/__kingdee_ha_ready`。
 
 ## 防止旧覆盖层生效
 
 旧版 systemd `zzz-performance.conf` 可能把独立版本目录只读挂载到源码路径；单独更新 Git 工作树不会改变服务实际代码。为每个节点设置发版门禁：
 
-1. 从干净签入的候选版本运行只读检查，先将 `--runtime-package` 指向计划挂载的包目录。缺失、内容不同或多出的 Python 源码都必须停止发布。
-2. 每次只排空一台。另一节点应可用，且确认目标没有在途调用，也没有待核对的写结果。更新发布产物和有效挂载，保留专用服务账号及只读代码目录。核对实际生效的 unit/drop-in、模块搜索路径、并发值和中心配置，不输出凭据或完整进程环境。
-3. 在逐台启动后、恢复入口流量前，从系统管理员已确认的运行进程 mount namespace 检查**实际导入的包**。例如在宿主机运行下列只读命令，将变量替换成已核对的主进程 ID 和进程内绝对包目录：
+1. 从干净签入的候选版本运行 `python3 scripts/check_ha_release.py --preflight-package /path/to/staged/kingdee_mcp`。此步骤只校验文件，不授权放流。
+2. 每次只排空一台。确认目标零在途、无待查写结果，另一台可用。记录目标当前的 systemd `InvocationID`；替换或移除旧挂载，更新 unit 后执行 daemon-reload，再仅重启目标服务。核对新 `InvocationID` 与旧值不同，以及生效 unit、并发值和中心配置，不输出凭据或完整进程环境。
+3. 重启后、恢复入口流量前，在目标宿主机直连本地进程验证。下面为示例，端口、unit、服务内包路径和策略须来自已批准配置：
 
    ```bash
-   python3 scripts/check_ha_release.py --runtime-package "/proc/$PID/root$RUNTIME_PACKAGE"
+   python3 -B scripts/check_ha_release.py --unit kingdee-mcp.service --port 8199 \
+     --expected-package /path/in/service/kingdee_mcp --schema mcp_live \
+     --history-mode active_legacy --history-ceiling write
    ```
 
-   不要用仓库源码目录代替进程路径。脚本只比对源码，不读取凭据，不证明进程已重启，也不代替健康检查。门禁失败不放流量，不更新另一节点。
-4. 验证 `/healthz`（含 PostgreSQL 主库、目录准备状态与 schema v2）、OAuth 身份、两中心各一次只读查询，并确认访问日志的 `perf` 阶段耗时及状态。不用真实 ERP 单据验证写入。写入授权撤回、失锁、超时和去重用隔离库及模拟上游验证。
+   门禁同时核对 systemd MainPID、InvocationID、mount namespace、启动时捕获的构建摘要、导入路径和当前挂载文件；还要求 PostgreSQL 可写主库、指定分区、schema v2、目录准备、直连与中心策略。普通 `/healthz` 返回 200 不算通过。失败不放流量，不更新另一节点。
+4. 验证 OAuth 身份、两中心各一次只读查询和访问日志。主备切换时先确认旧端退出业务路由且已排空，再切换新端；双接流按已确认的路由和预算恢复。写入撤权、失锁、超时和去重只用隔离库及模拟上游验证。
 
 ## 保护与回滚
 

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
-from . import ha_transport
+from . import dispatch, ha_store, ha_transport
 
 from .access_log import record_upstream_status, upstream_request_headers
 from .auth import AuthError
@@ -86,19 +86,24 @@ class ProcessManager:
         self.sent = False
         self.opinion_sent = False
 
-    async def post(self, endpoint, body, *, mutation=False):
-        # Do not refresh a session mid-page, follow redirects or replay a POST.
+    def check_authorization(self):
         check = getattr(self.client, "check", None)
         if check:
             check(self.context)
         if getattr(self.context, "check_grant", None):
             self.context.check_grant()
+
+    async def post(self, endpoint, body, *, mutation=False):
+        # Do not refresh a session mid-page, follow redirects or replay a POST.
+        self.check_authorization()
         headers = {"Cookie": self.cookie}
         if mutation:
-            if not self.sent:
-                from . import dispatch, ha_store
-                if ha_store.enabled() and not dispatch.claim_termination(self.client.config.acct_id, self.target.pid):
+            if ha_store.enabled():
+                if not self.sent and not dispatch.claim_termination(self.client.config.acct_id, self.target.pid):
                     raise ValueError("Workflow already attempted. Verify existing result; do not replay.")
+                # The committed claim must survive even if authorization changed while it waited.
+                dispatch.check_write_link()
+                self.check_authorization()
             headers = upstream_request_headers("workflow_terminate_unaudit", headers,
                                                {"Id": self.target.fid}, form_id=self.form)
             self.sent = True

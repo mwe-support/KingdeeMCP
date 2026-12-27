@@ -3,12 +3,14 @@ import asyncio
 import hashlib
 import os
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
 from kingdee_mcp import dispatch, ha_store, voucher_generation
 from kingdee_mcp.auth import AuthError
 from kingdee_mcp.centers import check_staff_access
+from kingdee_mcp.workflow_termination import ProcessManager
 
 
 pytestmark = pytest.mark.skipif(
@@ -94,3 +96,45 @@ def test_driver_preserves_named_and_positional_rows():
     assert row == (2,)
     assert row[0] == row["version"] == 2
     assert dict(row) == {"version": 2}
+
+
+@pytest.mark.parametrize("failure", ("revoked", "lost_lock"))
+def test_termination_denies_send_after_committed_claim(monkeypatch, pool, failure):
+    subject = f"fixture-{failure}"
+    sent = []
+    claimed = dispatch.claim_termination
+
+    def claim_then_change(account, pid):
+        assert claimed(account, pid)
+        with pool.connection() as other_node:
+            if failure == "revoked":
+                other_node.execute("INSERT INTO staff_sync.denied VALUES (%s)",
+                                   (hashlib.sha256(subject.encode()).hexdigest(),))
+            else:
+                holder = dispatch.guard.get().conn
+                assert other_node.execute("SELECT pg_terminate_backend(%s)", (holder.info.backend_pid,)).fetchone()[0]
+        return True
+
+    async def post(*args, **kwargs):
+        sent.append(args)
+        pytest.fail("must not attempt a write")
+
+    client = SimpleNamespace(check=lambda ctx: check_staff_access(ctx.operator),
+                             config=SimpleNamespace(acct_id=subject))
+    ctx = SimpleNamespace(operator=subject)
+    manager = ProcessManager(client, ctx, SimpleNamespace(post=post), "synthetic",
+                             {"form_id": "FIXTURE", "bill_id": "75"})
+    manager.target = SimpleNamespace(pid="75", fid="75")
+    monkeypatch.setattr(dispatch, "claim_termination", claim_then_change)
+
+    async def run(args, actor):
+        await manager.post("fixture", {}, mutation=True)
+
+    with pytest.raises(AuthError if failure == "revoked" else sqlite3.OperationalError):
+        asyncio.run(dispatch.execute("write", run, {}, ctx))
+    assert not sent and not manager.sent
+
+    async def recheck(args, actor):
+        assert claimed(subject, "75") is False
+
+    asyncio.run(dispatch.execute("write", recheck, {}, ctx))

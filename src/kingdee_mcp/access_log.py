@@ -61,6 +61,7 @@ class UpstreamAudit:
         self.key = key
         self.operator_context: OperatorContext | None = None
         self.task_ref: str | None = None
+        self.center_snapshot: dict[str, OperatorContext] | None = None
         self.events: list[dict[str, Any]] = []
         self.total = 0
 

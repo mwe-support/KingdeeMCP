@@ -25,7 +25,7 @@ from .config import ServiceConfig, TransportConfig, load_service_config, load_tr
 from .site_config import SITE
 from .kingdee_client import KingdeeWebAPIClient
 from .centers import CenterBindings, CenterRuntime, check_staff_access, load_centers
-from . import dispatch, ha_store, ha_transport, metrics, query_policy
+from . import dispatch, ha_store, ha_transport, metrics, query_policy, release_runtime
 from .permissions import is_write, tool_allowed
 from .routing import RouteError, catalog, resolve
 from .casdoor_auth import CasdoorAuth, IDENTITY, WHOAMI
@@ -182,6 +182,11 @@ class KingdeeLiteApplication:
         self.auth = AuthConfig.load(self.transport_config, self.service_config)
         if ha_store.enabled() != ha_transport.enabled() or (ha_store.enabled() and not registry):
             raise ValueError("HA requires configured centers, shared state and the guarded direct ERP transport")
+        self.release = None
+        if ha_store.enabled():
+            if not sys.dont_write_bytecode:
+                raise ValueError("HA requires PYTHONDONTWRITEBYTECODE=1")
+            self.release = release_runtime.capture()
         max_kingdee = int(os.getenv("MCP_MAX_CONCURRENT_KINGDEE_REQUESTS", "4") or "4")
         if registry:
             if self.transport_config.issuer_url != SITE.issuer:
@@ -222,6 +227,28 @@ class KingdeeLiteApplication:
         self._material_image_semaphore = threading.BoundedSemaphore(
             max(1, int(os.getenv("MCP_MAX_CONCURRENT_MATERIAL_IMAGE_TRANSFERS", "1") or "1"))
         )
+
+    def ha_readiness(self):
+        if not self.release or not (
+            ha_store.enabled() and ha_transport.enabled() and self.runtime and self.oauth and self.binding
+        ):
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False}
+        try:
+            centers = self.runtime.centers
+            if (not {"production", "history"} <= centers.keys()
+                    or centers["production"].environment != "production"
+                    or centers["history"].environment not in {"historical", "active_legacy"}
+                    or not ha_store.ready()):
+                return HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False}
+            ha_transport.trust()
+        except (OSError, ValueError, LookupError, sqlite3.Error, RuntimeError):
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False}
+        policy = {key: {"environment": center.environment, "ceiling": center.ceiling,
+                        "max_concurrent": center.limit} for key, center in centers.items()}
+        return HTTPStatus.OK, {**self.release, "ok": True, "store": "postgres",
+                               "schema": os.environ["MWE_PG_SCHEMA"], "schema_version": 2,
+                               "primary": True, "directory_ready": True, "direct_erp": True,
+                               "write_guard": True, "centers": policy}
 
     def close(self) -> None:
         self._runner.close()
@@ -361,7 +388,9 @@ class KingdeeLiteApplication:
                      "access": "write" if "write" in choice.allowed_tools else "read",
                      "default": key == context.center_id}
                     for key, choice in choices.items()]}
-                self.check_delivery(context)
+                self.check_delivery(context, choices)
+                if audit := current_upstream_audit.get():
+                    audit.center_snapshot = choices
             if self.runtime and name != WHOAMI and isinstance(payload, dict):
                 payload = {**payload, "source": {"data_center": context.center_id,
                                                 "name": self.runtime.centers[context.center_id].name}}
@@ -393,7 +422,7 @@ class KingdeeLiteApplication:
                 self._material_image_semaphore.release()
             self._fair.release(context.operator, kind)
 
-    def check_delivery(self, context):
+    def check_delivery(self, context, center_snapshot=None):
         if context and (not self.runtime or not context.center_id):
             context.check_grant()
         if self.runtime and context:
@@ -401,6 +430,8 @@ class KingdeeLiteApplication:
                 self.runtime.store.check(context)
             else:
                 check_staff_access(context.operator)
+            if center_snapshot is not None and self.runtime.store.contexts(context.operator) != center_snapshot:
+                raise AuthError("center permissions changed")
 
 
 def withheld():
@@ -660,10 +691,11 @@ def _build_http_handler(app: KingdeeLiteApplication) -> type[BaseHTTPRequestHand
             self.send_header("Access-Control-Max-Age", "300")
             self.send_header("Access-Control-Expose-Headers", "X-Request-ID")
 
-        def _send_json(self, status: int, payload: dict[str, Any], request_id: str, *, context=None) -> tuple[int, bool]:
+        def _send_json(self, status: int, payload: dict[str, Any], request_id: str, *,
+                       context=None, center_snapshot=None) -> tuple[int, bool]:
             body = b"" if status == HTTPStatus.NO_CONTENT else json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             if context is not None:
-                app.check_delivery(context)
+                app.check_delivery(context, center_snapshot)
             try:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -727,7 +759,8 @@ def _build_http_handler(app: KingdeeLiteApplication) -> type[BaseHTTPRequestHand
             context = audit.operator_context
             try:
                 response_bytes, delivered = self._send_json(http_status, payload, request_id,
-                    context=context if app.runtime and http_status == HTTPStatus.OK else None)
+                    context=context if app.runtime and http_status == HTTPStatus.OK else None,
+                    center_snapshot=audit.center_snapshot)
             except (AuthError, sqlite3.Error):
                 status, error_type = "error", "access_revoked"
                 if mcp_method == "tools/call":
@@ -803,6 +836,16 @@ def _build_http_handler(app: KingdeeLiteApplication) -> type[BaseHTTPRequestHand
             self.wfile.write(output)
 
         def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/__kingdee_ha_ready":
+                # The trusted edge transports Unix-socket requests. Never expose
+                # local process details over that channel or the public proxy.
+                host = self.headers.get("Host", "")
+                local = (self.connection.family in (socket.AF_INET, socket.AF_INET6)
+                         and self.client_address[0] == "127.0.0.1"
+                         and host == f"127.0.0.1:{self.server.server_port}")
+                status, payload = app.ha_readiness() if local else (HTTPStatus.NOT_FOUND, {"ok": False})
+                self._send_json(status, payload, uuid.uuid4().hex)
+                return
             if app.binding and self.path.partition("?")[0] in {ACCOUNT, BASE, CALLBACK, AUTHORIZE}:
                 return self._binding_response("GET")
             self._handle_json_request("GET")
