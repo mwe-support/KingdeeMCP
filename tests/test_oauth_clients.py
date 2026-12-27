@@ -14,7 +14,7 @@ import pytest
 from cryptography.fernet import Fernet
 
 from kingdee_mcp.auth import AuthError, OperatorContext
-from kingdee_mcp.binding import AUTHORIZE, BASE, CALLBACK, COOKIE, ORIGIN, REDIRECT, TOKEN, BindingFlow
+from kingdee_mcp.binding import ACCOUNT, AUTHORIZE, BASE, CALLBACK, COOKIE, ORIGIN, REDIRECT, TOKEN, BindingFlow
 from kingdee_mcp.oauth_clients import ClientStore, REGISTER, REVOKE
 from kingdee_mcp.mcp_lite import KingdeeLiteApplication, create_http_server
 from kingdee_mcp.access_log import AccessLogConfig, JsonAccessLogger
@@ -58,17 +58,25 @@ def consent(f, client, uri=URI, decision="allow", before=None, audit=None):
     assert upstream["client_id"] == [f.auth.client_id] and upstream["redirect_uri"] == [ORIGIN + CALLBACK]
     status, sid, body = f.handle("GET", CALLBACK+"?code=demo&state="+upstream["state"][0],
                                  {"Cookie": COOKIE+"="+sid}, b"")
+    if f.accounts:
+        assert (status, body) == (303, ACCOUNT)
+        status, sid, body = f.handle("GET", ACCOUNT, {"Cookie": COOKIE+"="+sid}, b"")
+        action_path = ACCOUNT
+        csrf = re.search('name="csrf" value="([^"]+)"', body)[1]
+        data = urlencode(dict(csrf=csrf, action="continue" if decision == "allow" else "deny")).encode()
+    else:
+        action_path = BASE
+        csrf = re.search('name="consent" value="([^"]+)"', body)[1]
+        data = urlencode(dict(consent=csrf, decision=decision)).encode()
     assert status == 200 and uri in body and "secret-refresh" not in body
-    csrf = re.search('name="consent" value="([^"]+)"', body)[1]
     headers = {"Cookie": COOKIE+"="+sid, "Origin": ORIGIN,"Content-Type":"application/x-www-form-urlencoded"}
-    data = urlencode(dict(consent=csrf,decision=decision)).encode()
-    assert f.handle("POST", BASE, headers | {"Origin":"https://invalid.test"}, data)[0] == 400
+    assert f.handle("POST", action_path, headers | {"Origin":"https://invalid.test"}, data)[0] == 400
     if before:
         before(body)
-        assert f.handle("POST", BASE, headers, data)[0] == 400
+        assert f.handle("POST", action_path, headers, data)[0] == 400
         return
-    status, _, result = f.handle("POST", BASE, headers, data, audit)
-    assert f.handle("POST", BASE, headers, data)[0] == 400
+    status, _, result = f.handle("POST", action_path, headers, data, audit)
+    assert f.handle("POST", action_path, headers, data)[0] == 400
     if decision != "allow":
         assert status == 303 and result.startswith(uri+"?")
         assert parse_qs(urlsplit(result).query)==dict(error=["access_denied"],state=["fixture-state"],iss=[RESOURCE])

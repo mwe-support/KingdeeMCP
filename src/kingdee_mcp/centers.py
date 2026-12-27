@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sqlite3
+from . import ha_store, metrics
 import threading
 import time
 from contextlib import asynccontextmanager, contextmanager
@@ -23,6 +24,11 @@ from .site_config import SITE
 
 def check_staff_access(subject):
     """Use the local, atomic deny list even for JWTs issued before offboarding."""
+    if ha_store.enabled():
+        try:
+            ha_store.check_denied(hashlib.sha256(subject.encode()).hexdigest())
+        except (sqlite3.Error, ValueError, OSError) as exc:
+            raise AuthError("Directory state unavailable or access revoked") from exc
     path = os.environ.get("MCP_DIRECTORY_REVOCATIONS")
     ledger = os.getenv("MCP_REVOCATION_LEDGER")
     if not path:
@@ -79,8 +85,10 @@ def load_centers(path, credentials):
         env = entry["environment"]
         if (not re.fullmatch("[a-z][a-z0-9_-]{0,39}", key)
                 or type(entry["enabled"]) is not bool or type(entry["self_binding"]) is not bool
-                or env not in {"production", "historical", "test"}
-                or env != {"history": "historical", "production": "production", "sandbox": "test"}.get(key, env)
+                or env not in {"production", "historical", "active_legacy", "test"}
+                or (key == "history" and env not in {"active_legacy", "historical"})
+                or (env == "active_legacy" and key != "history")
+                or env != {"production": "production", "sandbox": "test"}.get(key, env)
                 or entry["access_ceiling"] not in {"read", "write"}
                 or (env == "historical" and entry["access_ceiling"] != "read")
                 or (env == "test" and entry["self_binding"])):
@@ -101,7 +109,8 @@ def load_centers(path, credentials):
                     or not 1 <= limit <= 32 or not 0 < ttl <= 86400):
                 raise ValueError
             config = ServiceConfig(url, acct, app, secret, int(values.get("KINGDEE_LCID", 2052)),
-                                   session_ttl_seconds=ttl, center_id=key, credential_version=version)
+                                   session_ttl_seconds=ttl, center_id=key, credential_version=version,
+                                   expected_center_name=entry["name"] if env in {"historical", "active_legacy"} else "")
             centers[key] = Center(config, entry["name"], env, entry["access_ceiling"], entry["self_binding"], limit)
             accounts.add(acct)
             apps.add(app)
@@ -115,6 +124,7 @@ def load_centers(path, credentials):
 class RequestBudget:
     """Share slots between threaded binding verification and asynchronous ERP operations."""
     def __init__(self, total, centers):
+        self.waiters = []
         self.global_slots = threading.BoundedSemaphore(total)
         self.local = {k: threading.BoundedSemaphore(c.limit) for k, c in centers.items()}
 
@@ -141,11 +151,23 @@ class RequestBudget:
 
     @asynccontextmanager
     async def slot(self, key):
-        deadline = time.monotonic() + float(os.getenv("MCP_TOOL_QUEUE_TIMEOUT_SECONDS", "3"))
-        while not self.acquire(key):
-            if time.monotonic() >= deadline:
-                raise TimeoutError("WebAPI busy")
-            await asyncio.sleep(0.02)
+        started = time.monotonic()
+        deadline = started + float(os.getenv("MCP_TOOL_QUEUE_TIMEOUT_SECONDS", "3"))
+        # FIFO per ledger. Blocked ledgers must not starve other ledgers.
+        ticket = (key, object())
+        self.waiters.append(ticket)
+        try:
+            while True:
+                first = next(t for t in self.waiters if t[0] == key)
+                if first is ticket and self.acquire(key):
+                    break
+                if time.monotonic() >= deadline:
+                    metrics.mark("rejected","api")
+                    raise TimeoutError("WebAPI busy")
+                await asyncio.sleep(0.01)
+        finally:
+            self.waiters.remove(ticket)
+            metrics.elapsed("api_wait_ms", started)
         try:
             yield
         finally:
@@ -157,6 +179,12 @@ class CenterBindings:
     def __init__(self, filename, issuer, centers):
         self.filename, self.issuer, self.centers = filename, issuer, centers
         self.account = centers["production"].config.acct_id
+        if ha_store.enabled():
+            ha_store.validate("bindings")
+            with self.connect() as conn:
+                if conn.execute("SELECT 1 FROM bindings WHERE issuer<>? LIMIT 1",(issuer,)).fetchone():
+                    raise RuntimeError("Mismatched issuer")
+            return
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -201,7 +229,7 @@ class CenterBindings:
             db.execute("PRAGMA user_version=2")
 
     def connect(self):
-        return sqlite3.connect(self.filename, timeout=2)
+        return ha_store.connect() if ha_store.enabled() else sqlite3.connect(self.filename, timeout=2)
 
     def add(self, subject, username, uid, center_id="production"):
         self.update_account(subject, center_id, "add", 0, username, uid)
@@ -333,6 +361,7 @@ class CenterBindings:
         # Do not silently forward reads to another ledger when a default is missing.
         return OperatorContext(subject, "", frozenset({"kingdee_whoami"}))
 
+    @metrics.measure("auth_ms")
     def check(self, context):
         context.check_grant()
         check_staff_access(context.operator)

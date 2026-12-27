@@ -25,7 +25,8 @@ from .config import ServiceConfig, TransportConfig, load_service_config, load_tr
 from .site_config import SITE
 from .kingdee_client import KingdeeWebAPIClient
 from .centers import CenterBindings, CenterRuntime, check_staff_access, load_centers
-from .permissions import tool_allowed
+from . import dispatch, ha_store, ha_transport, metrics, query_policy
+from .permissions import is_write, tool_allowed
 from .routing import RouteError, catalog, resolve
 from .casdoor_auth import CasdoorAuth, IDENTITY, WHOAMI
 from .oauth_clients import REGISTER, REVOKE, references
@@ -48,7 +49,11 @@ class KingdeeThreadingHTTPServer(ThreadingHTTPServer):
 
 
 class CloudflareOriginServer(KingdeeThreadingHTTPServer):
-    address_family = socket.AF_UNIX
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        if not hasattr(socket, "AF_UNIX") or not hasattr(os, "geteuid"):
+            raise RuntimeError("The trusted origin socket requires POSIX Unix sockets")
+        self.address_family = socket.AF_UNIX
+        super().__init__(*args, **kwargs)
 
     def server_bind(self) -> None:
         parent = Path(self.server_address).parent.stat()
@@ -76,6 +81,7 @@ class AsyncLoopRunner:
                 job.cancel()
             if jobs:
                 self._loop.run_until_complete(asyncio.gather(*jobs, return_exceptions=True))
+            self._loop.run_until_complete(ha_transport.shutdown())
             self._loop.close()
 
     def run(self, coro, *, timeout: float | None = None) -> Any:
@@ -174,6 +180,8 @@ class KingdeeLiteApplication:
         self.service_config = service_config or load_service_config()
         self.transport_config = transport_config or load_transport_config()
         self.auth = AuthConfig.load(self.transport_config, self.service_config)
+        if ha_store.enabled() != ha_transport.enabled() or (ha_store.enabled() and not registry):
+            raise ValueError("HA requires configured centers, shared state and the guarded direct ERP transport")
         max_kingdee = int(os.getenv("MCP_MAX_CONCURRENT_KINGDEE_REQUESTS", "4") or "4")
         if registry:
             if self.transport_config.issuer_url != SITE.issuer:
@@ -209,6 +217,8 @@ class KingdeeLiteApplication:
                 raise ValueError("DCR requires an audit path and a 32-byte audit key")
         self._runner = AsyncLoopRunner()
         self._tool_semaphore = threading.BoundedSemaphore(max(1, int(os.getenv("MCP_MAX_CONCURRENT_TOOLS", "8") or "8")))
+        self._fair = dispatch.Fair(self._tool_semaphore)
+        self._reads = query_policy.Reads()
         self._material_image_semaphore = threading.BoundedSemaphore(
             max(1, int(os.getenv("MCP_MAX_CONCURRENT_MATERIAL_IMAGE_TRANSFERS", "1") or "1"))
         )
@@ -274,6 +284,7 @@ class KingdeeLiteApplication:
         return jsonrpc_error(request_id, -32601, f"Method not found: {method}")
 
     def call_tool(self, name: str, arguments: dict[str, Any], context: OperatorContext) -> dict[str, Any]:
+        metrics.mark("dispatch", 1)
         tool = self.tools.get(name)
         if self.runtime and tool and name != WHOAMI:
             try:
@@ -289,6 +300,9 @@ class KingdeeLiteApplication:
         if not tool_allowed(name, context.allowed_tools):
             return tool_result({"ok": False, "error": {"type": "disallowed_tool", "message": f"Tool is not allowed for this token: {name}"}}, is_error=True)
         try:
+            if name == "kingdee_generate_vouchers":
+                from .voucher_preflight import validate
+                validate(arguments)
             if name == "kingdee_workflow_terminate_unaudit":
                 if not isinstance(arguments, dict) or type(arguments.get("dry_run", False)) is not bool:
                     raise ValueError("dry_run must be a boolean")
@@ -297,16 +311,31 @@ class KingdeeLiteApplication:
                                                  or (key == "bill_id" and type(arguments[key]) is int)):
                         raise ValueError(f"Invalid {key}")
             coerced = coerce_arguments(tool.input_schema, arguments)
+            if name == "kingdee_query_bills":
+                coerced.setdefault("field_keys","FID,FBillNo,FDate,FDocumentStatus")
+                coerced.setdefault("order_string","FID DESC")
+                try:
+                    query_policy.normalize(coerced, arguments)
+                except ValueError as exc:
+                    metrics.mark("failure", "query_validation")
+                    return tool_result({"ok": False, "error": {"type": "invalid_arguments", "message": str(exc)}}, is_error=True)
         except Exception as exc:
             return tool_result({"ok": False, "error": {"type": "invalid_arguments", "message": str(exc)}}, is_error=True)
         if name in {"kingdee_workflow_task", "kingdee_workflow_approve"}:
             if audit := current_upstream_audit.get():
                 audit.task_ref = audit.fingerprint("workflow-task", coerced.get("task_id"))
-        acquired = self._tool_semaphore.acquire(timeout=float(os.getenv("MCP_TOOL_QUEUE_TIMEOUT_SECONDS", "3") or "3"))
+        kind = dispatch.category(name, coerced, is_write(name, coerced))
+        metrics.mark("kind", kind)
+        with metrics.measure("tool_wait_ms"):
+            acquired = self._fair.acquire(context.operator, kind, float(os.getenv("MCP_TOOL_QUEUE_TIMEOUT_SECONDS", "3") or "3"))
         if not acquired:
-            if name == "kingdee_workflow_terminate_unaudit":
+            metrics.mark("rejected","tool")
+            if name in {"kingdee_workflow_terminate_unaudit", "kingdee_generate_vouchers"}:
                 return tool_result({"success": False, "outcome": "not_executed", "retry_write": False,
                                     "error": {"type": "server_busy", "message": "服务繁忙，未执行，请勿自动重试"}})
+            if kind == "write":
+                return tool_result({"ok": False, "outcome": "not_executed", "retry_write": False,
+                                    "error": {"type": "server_busy", "message": "Busy; no automatic write retry"}}, is_error=True)
             return tool_result({"ok": False, "error": {"type": "server_busy", "message": "Server is busy; retry later"}}, is_error=True)
         image_acquired = False
         try:
@@ -320,27 +349,49 @@ class KingdeeLiteApplication:
                         is_error=True,
                     )
             self.check_delivery(context)
-            payload = self._runner.run(tool.handler(coerced, context), timeout=float(os.getenv("MCP_TOOL_CALL_TIMEOUT_SECONDS", "120") or "120"))
+            with metrics.measure("handler_ms"):
+                async def run_handler(params, actor):
+                    return await self._reads.call(name, params, actor, tool.handler)
+                payload = self._runner.run(dispatch.execute(kind, run_handler, coerced, context), timeout=float(os.getenv("MCP_TOOL_CALL_TIMEOUT_SECONDS", "120") or "120"))
             self.check_delivery(context)
+            if self.runtime and name == WHOAMI:
+                choices = self.runtime.store.contexts(context.operator)
+                payload = {**payload, "kingdee_bound": bool(choices), "data_centers": [
+                    {"data_center": key, "name": self.runtime.centers[key].name,
+                     "access": "write" if "write" in choice.allowed_tools else "read",
+                     "default": key == context.center_id}
+                    for key, choice in choices.items()]}
+                self.check_delivery(context)
             if self.runtime and name != WHOAMI and isinstance(payload, dict):
                 payload = {**payload, "source": {"data_center": context.center_id,
                                                 "name": self.runtime.centers[context.center_id].name}}
             return tool_result(payload)
         except AuthError:
             return withheld()
+        except dispatch.GuardBusy:
+            metrics.mark("rejected", "guard")
+            return tool_result({"ok": False, "outcome": "not_executed", "retry_write": False,
+                                "error": {"type": "server_busy", "message": "Write in progress. Do not replay."}}, is_error=True)
         except Exception as exc:
+            metrics.mark("failure", metrics.classify(exc))
+            if kind == "write":
+                metrics.mark("check_write")
             try:
                 self.check_delivery(context)
             except AuthError:
                 return withheld()
+            if name == "kingdee_generate_vouchers":
+                return tool_result({"success": False, "outcome": "unknown", "retry_write": False,
+                                    "error": {"type": "unverified", "message": "请核对收款单与凭证，禁止自动重试"}})
             if name == "kingdee_workflow_terminate_unaudit":
                 return tool_result({"success": False, "outcome": "unknown", "retry_write": False,
                                     "error": {"type": "unverified", "message": "请回查单据和实例，禁止自动重试"}})
-            return tool_result({"ok": False, "error": {"type": type(exc).__name__, "message": str(exc)[:500]}}, is_error=True)
+            flags = {"retry_write": False, "outcome_unknown": True} if kind == "write" else {}
+            return tool_result({"ok": False, **flags, "error": {"type": type(exc).__name__, "message": str(exc)[:500]}}, is_error=True)
         finally:
             if image_acquired:
                 self._material_image_semaphore.release()
-            self._tool_semaphore.release()
+            self._fair.release(context.operator, kind)
 
     def check_delivery(self, context):
         if context and (not self.runtime or not context.center_id):
@@ -500,10 +551,15 @@ def access_response_status(
     if mcp_method != "tools/call":
         return "success", None
     result = payload.get("result")
-    if not isinstance(result, dict) or not result.get("isError"):
+    if not isinstance(result, dict):
         return "success", None
     structured = result.get("structuredContent")
     error = structured.get("error") if isinstance(structured, dict) else None
+    business_failure = isinstance(error, dict) and (
+        structured.get("success") is False or structured.get("ok") is False
+    )
+    if not result.get("isError") and not business_failure:
+        return "success", None
     error_type = str(error.get("type") or "tool_error") if isinstance(error, dict) else "kingdee_business_error"
     return "error", error_type
 
@@ -511,6 +567,16 @@ def access_response_status(
 def process_http_request(app: KingdeeLiteApplication, *, method: str, path: str, headers: dict[str, str] | None = None, body: bytes | None = None) -> tuple[int, dict[str, Any]]:
     headers = {str(k): str(v) for k, v in (headers or {}).items()}
     if method == "GET" and path == "/healthz":
+        if ha_store.enabled():
+            try:
+                with ha_store.connect() as db:
+                    mwe_state_ready = db.execute("""SELECT s.enabled, s.last_ok IS NOT NULL, NOT pg_is_in_recovery(),
+                           (SELECT version FROM schema_info WHERE id=1) FROM staff_sync.schedule s WHERE s.id=1""").fetchone()
+                    if not mwe_state_ready or not all(mwe_state_ready[1:3]) or mwe_state_ready[3] != 2 or (
+                            os.environ["MWE_PG_SCHEMA"] == "mcp_live" and not mwe_state_ready[0]):
+                        return HTTPStatus.SERVICE_UNAVAILABLE, {"ok":False}
+            except Exception:
+                return HTTPStatus.SERVICE_UNAVAILABLE, {"ok":False}
         return HTTPStatus.OK, {"ok": True, "server": SERVER_NAME, "version": SERVER_VERSION, "auth": app.auth.summary()}
     if app.binding and method == "GET" and path in {"/.well-known/oauth-authorization-server/mcp",
             "/mcp/.well-known/openid-configuration", "/mcp/.well-known/oauth-authorization-server"}:
@@ -623,6 +689,9 @@ def _build_http_handler(app: KingdeeLiteApplication) -> type[BaseHTTPRequestHand
             mcp_method, tool_name = access_request_metadata(body)
             audit = app.access_logger.upstream_audit(request_id)
             audit_token = current_upstream_audit.set(audit)
+            perf = {}
+            perf_token = metrics.current.set(perf)
+            scope_token = query_policy.scope.set(query_policy.request_scope(headers))
             error_type: str | None = None
             try:
                 http_status, payload = process_http_request(
@@ -652,6 +721,8 @@ def _build_http_handler(app: KingdeeLiteApplication) -> type[BaseHTTPRequestHand
                 )
             finally:
                 current_upstream_audit.reset(audit_token)
+                query_policy.scope.reset(scope_token)
+                metrics.current.reset(perf_token)
 
             context = audit.operator_context
             try:
@@ -667,6 +738,12 @@ def _build_http_handler(app: KingdeeLiteApplication) -> type[BaseHTTPRequestHand
             if not delivered:
                 status = "client_disconnected"
                 error_type = "connection_closed"
+            if perf.get("kind") == "write":
+                result = payload.get("result") if isinstance(payload, dict) else None
+                content = result.get("structuredContent") if isinstance(result, dict) else None
+                if (isinstance(content, dict) and (content.get("outcome_unknown") or content.get("outcome") == "unknown")) or (
+                    status == "client_disconnected" or error_type == "access_revoked"):
+                    perf["check_write"] = 1
             if tool_name is not None or status != "success":
                 app.access_logger.write(
                     {
@@ -688,6 +765,7 @@ def _build_http_handler(app: KingdeeLiteApplication) -> type[BaseHTTPRequestHand
                         "error_type": error_type,
                         "task_ref": audit.task_ref,
                         "upstream": [dict(event) for event in audit.events],
+                        "perf": dict(perf),
                         "upstream_truncated": audit.total > len(audit.events),
                     }
                 )

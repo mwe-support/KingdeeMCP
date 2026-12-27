@@ -19,6 +19,7 @@ class ServiceConfig:
     session_ttl_seconds: float = 1200.0
     center_id: str = ""
     credential_version: int = 1
+    expected_center_name: str = ""
 
 
 @dataclass(frozen=True)

@@ -6,6 +6,8 @@ on:
       - 'src/**/*.py'
       - 'harness/**'
       - 'tests/**/*.py'
+      - 'scripts/check_ha_release.py'
+      - 'deploy/systemd/**'
       - 'pyproject.toml'
       - '.github/workflows/harness-check.yml'
   pull_request:
@@ -22,11 +24,34 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: pip install -e ".[test]"
+        run: pip install -e ".[test,ha]"
 
       - name: Run harness rules check (dry-run with sample)
         run: |
           python scripts/check_harness.py --rules
 
       - name: Run unit tests
-        run: python -m pytest tests/test_lightweight_mcp.py tests/test_tool_profiles.py tests/test_auth_mapping.py tests/test_limits.py -q
+        run: python -m pytest --ignore=tests/e2e -m "not e2e" -q
+
+  shared-state:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: kingdee_ci
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 15433:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d kingdee_ci"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -e ".[test,ha]"
+      - run: python -m pytest tests/test_ha_postgres.py -q
+        env:
+          KINGDEE_CI_POSTGRES: '1'

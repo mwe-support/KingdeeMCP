@@ -17,7 +17,7 @@ from .auth import OperatorContext
 
 MAX_ACCESS_LOG_RETENTION_DAYS = 30
 _WRITE_OPERATIONS = {"save", "submit", "audit", "unaudit", "delete", "push", "workflow_audit",
-                     "workflow_terminate_unaudit"}
+                     "workflow_terminate_unaudit", "voucher_generate", "voucher_start"}
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_.:/-]{1,128}")
 _MAX_UPSTREAM_EVENTS = 16
 
@@ -75,7 +75,10 @@ class UpstreamAudit:
     def add(self, operation: str, data: Any, form_id: Any, upstream_id: str) -> None:
         self.total += 1
         if len(self.events) >= _MAX_UPSTREAM_EVENTS:
-            return
+            if operation not in {"voucher_generate", "voucher_start"}:
+                return
+            # Keep the one-shot commands even when the read-only checks filled the buffer.
+            self.events.pop(0)
         event: dict[str, Any] = {"action": operation, "request_id": upstream_id}
         data = data if isinstance(data, dict) else {}
         if form := self.fingerprint("form", form_id or data.get("FormId")):

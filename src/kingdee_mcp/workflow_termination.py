@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+from . import ha_transport
 
 from .access_log import record_upstream_status, upstream_request_headers
 from .auth import AuthError
@@ -94,6 +95,10 @@ class ProcessManager:
             self.context.check_grant()
         headers = {"Cookie": self.cookie}
         if mutation:
+            if not self.sent:
+                from . import dispatch, ha_store
+                if ha_store.enabled() and not dispatch.claim_termination(self.client.config.acct_id, self.target.pid):
+                    raise ValueError("Workflow already attempted. Verify existing result; do not replay.")
             headers = upstream_request_headers("workflow_terminate_unaudit", headers,
                                                {"Id": self.target.fid}, form_id=self.form)
             self.sent = True
@@ -360,7 +365,7 @@ async def terminate(client, context, args, recent=None):
         require(type(result["dry_run"]) is bool, "dry_run 必须为布尔值")
         async with client._semaphore(), httpx.AsyncClient(
             timeout=client.timeout, follow_redirects=False, trust_env=False,
-            transport=httpx.AsyncHTTPTransport(http1=True, retries=0),
+            transport=ha_transport.transport(http1=True, retries=0),
         ) as http:
             cookie = await client.cookie_header(context)
             manager = ProcessManager(client, context, http, cookie, args)

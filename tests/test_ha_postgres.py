@@ -1,0 +1,96 @@
+"""Use only a disposable PostgreSQL service and a mocked ERP sender."""
+import asyncio
+import hashlib
+import os
+import sqlite3
+
+import pytest
+
+from kingdee_mcp import dispatch, ha_store, voucher_generation
+from kingdee_mcp.auth import AuthError
+from kingdee_mcp.centers import check_staff_access
+
+
+pytestmark = pytest.mark.skipif(
+    os.getenv("KINGDEE_CI_POSTGRES") != "1", reason="requires disposable postgres CI service"
+)
+
+
+@pytest.fixture(scope="module")
+def pool():
+    from psycopg import connect
+    from psycopg_pool import ConnectionPool
+
+    kwargs = dict(host="127.0.0.1", port=15433, dbname="kingdee_ci", user="postgres",
+                  connect_timeout=3)
+    with connect(**kwargs) as db:
+        db.execute("""
+            CREATE SCHEMA mcp_verify;
+            CREATE SCHEMA staff_sync;
+            CREATE TABLE mcp_verify.schema_info(id int PRIMARY KEY, version int NOT NULL);
+            INSERT INTO mcp_verify.schema_info VALUES (1, 2);
+            CREATE TABLE mcp_verify.claims(ref text PRIMARY KEY, created bigint NOT NULL);
+            CREATE TABLE staff_sync.schedule(id int PRIMARY KEY, enabled boolean, last_ok timestamptz);
+            CREATE TABLE staff_sync.denied(subject_hash text PRIMARY KEY);
+            INSERT INTO staff_sync.schedule VALUES(1, true, now());
+        """)
+    with ConnectionPool(kwargs={**kwargs, "options": "-c search_path=mcp_verify,pg_catalog",
+                                "row_factory": ha_store.record_factory},
+                        min_size=1, max_size=4, timeout=3, open=False) as pool:
+        yield pool
+
+
+@pytest.fixture(autouse=True)
+def shared_state(monkeypatch, pool):
+    monkeypatch.setattr(ha_store, "_enabled", True)
+    monkeypatch.setattr(ha_store, "get_pool", lambda: pool)
+    monkeypatch.setenv("MWE_PG_SCHEMA", "mcp_verify")
+    monkeypatch.delenv("MCP_DIRECTORY_REVOCATIONS", raising=False)
+    monkeypatch.delenv("MCP_REVOCATION_LEDGER", raising=False)
+
+
+def test_contending_write_cannot_dispatch_but_can_after_release(pool):
+    sent = []
+
+    async def fake_erp(args, ctx):
+        dispatch.check_write_link()
+        sent.append(1)
+
+    with pool.connection() as other_node:
+        other_node.execute("SELECT pg_advisory_xact_lock(22611229)")
+        with pytest.raises(dispatch.GuardBusy):
+            asyncio.run(dispatch.execute("write", fake_erp, {}, None))
+        assert not sent
+    asyncio.run(dispatch.execute("write", fake_erp, {}, None))
+    assert sent == [1]
+
+
+def test_claims_survive_connections_and_conflict_rolls_back_batch():
+    assert not voucher_generation.claimed("fixture", 10, [31, 33])
+    voucher_generation.reserve("fixture", 10, [31])
+    with pytest.raises(voucher_generation.Refused, match="Do not repeat"):
+        voucher_generation.reserve("fixture", 10, [33, 31])
+    assert voucher_generation.claimed("fixture", 10, [31])
+    assert not voucher_generation.claimed("fixture", 10, [33])
+    assert not voucher_generation.claimed("different-ledger", 10, [31])
+    with pytest.raises(sqlite3.IntegrityError):
+        with ha_store.connect(write=True) as db:
+            db.reserve([("synthetic", 0), ("synthetic", 0)])
+
+
+def test_staff_revocation_blocks_other_connection(pool):
+    subject = "fixture-employee"
+    check_staff_access(subject)
+    with pool.connection() as other_node:
+        other_node.execute("INSERT INTO staff_sync.denied VALUES (%s)",
+                           (hashlib.sha256(subject.encode()).hexdigest(),))
+    with pytest.raises(AuthError, match="revoked"):
+        check_staff_access(subject)
+
+
+def test_driver_preserves_named_and_positional_rows():
+    with ha_store.connect() as db:
+        row = db.execute("SELECT version FROM schema_info WHERE id=?", (1,)).fetchone()
+    assert row == (2,)
+    assert row[0] == row["version"] == 2
+    assert dict(row) == {"version": 2}

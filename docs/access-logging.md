@@ -2,6 +2,12 @@
 
 > Legacy Bearer reference. For OAuth deployments, see [deployment.md](deployment.md) and [oauth-gateway.md](oauth-gateway.md).
 
+Tool-call events also include sparse `perf` fields such as `kind`, `tool_wait_ms`,
+`api_wait_ms`, `auth_ms`, `pg_wait_ms`, `upstream_headers_ms`, and `handler_ms`.
+`joined_read` and `metadata_hit` indicate upstream work avoided.
+`check_write` flags a write that may require manual reconciliation, not permission to retry.
+These fields contain stage timings and categories, not authentication headers or request bodies.
+
 KingdeeMCP writes one UTF-8 JSON object for every tool call and every failed or
 disconnected HTTP/MCP request. Successful health checks, initialization,
 `ping`, `tools/list`, and GET connection probes are excluded to avoid

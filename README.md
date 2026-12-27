@@ -40,6 +40,8 @@ codex mcp login kingdee
 
 使用 Linux、systemd、HTTPS 反向代理、Casdoor 和每个数据中心独立的金蝶第三方应用。**从 [部署与升级指南](docs/deployment.md) 开始**。示例不能直接用于生产。已有部署升级前须准备仓库外的站点策略文件，保留原有绑定、密钥和客户端记录。
 
+已运行 PostgreSQL 共享状态的单活主备请使用 [HA 发版与防覆盖校验](docs/ha-release.md)。
+
 - [多中心与授权管理](docs/multi-center.md)：追加绑定、切换默认中心、调整角色和撤销授权。
 - [工作流操作](docs/workflow.md)：写入时明确操作对象，结果不明先回查，禁止自动重放。
 - 只读、可写和历史中心的实际工具范围以 `tools/list` 为准。新绑定默认申请 `write`，受中心上限、管理员设置和 ERP 权限共同约束。历史中心只读；测试中心须显式授权。多中心写操作必须指定 `data_center`。

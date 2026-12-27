@@ -2,6 +2,8 @@
 
 适用于 `main` / `kingdee-oauth`。按 Linux + systemd + Nginx 单实例部署。下文使用示例域名，**仅在管理员控制的配置目录填写真实值**。旧版安装脚本和根目录 .env.example 不用于此模式。请从 [旧版分支](https://github.com/mwe-support/KingdeeMCP/tree/kingdee-bearer) 查阅静态 Bearer 方案。
 
+已迁移共享 PostgreSQL 状态的单活主备部署见 [HA 发版与防覆盖校验](ha-release.md)，不执行本页的首次安装。
+
 ## 1. 身份与路由
 
 - 准备 HTTPS 站点，例如 `https://erp.example.com`。网关的 /mcp 与金蝶 /k3cloud/ 须同源。授权目标取自管理员站点策略，不读取请求 Host。避免路径、尾部斜杠或大小写差异。

@@ -89,7 +89,8 @@ def test_token_cli_create_updates_config_without_plaintext_token(tmp_path, capsy
         "enabled": True,
         "allowed_tools": ["read", "kingdee_query_operation_logs"],
     }
-    assert oct(os.stat(config_path).st_mode & 0o777) == "0o600"
+    if os.name == "posix":
+        assert os.stat(config_path).st_mode & 0o777 == 0o600
 
 
 def test_token_cli_hash_command(capsys):
@@ -135,4 +136,5 @@ def test_generate_token_script_runs_without_installed_package(tmp_path):
     assert data["tokens"][token_hash]["operator"] == "script-user"
     assert data["tokens"][token_hash]["kingdee_username"] == "KD_SCRIPT"
     assert data["tokens"][token_hash]["allowed_tools"] == ["read"]
-    assert oct(os.stat(config_path).st_mode & 0o777) == "0o600"
+    if os.name == "posix":
+        assert os.stat(config_path).st_mode & 0o777 == 0o600

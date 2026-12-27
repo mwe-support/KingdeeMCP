@@ -6,12 +6,15 @@ from dataclasses import dataclass
 from typing import Callable
 
 import httpx
+from . import ha_transport
 
 from .config import ServiceConfig
 from .auth import OperatorContext
 
 
-def account_matches(identity, acct_id, *, required):
+def account_matches(identity, acct_id, *, required, expected_name=""):
+    if expected_name and identity.get("DataCenterName", expected_name) != expected_name:
+        return False
     # K3Cloud 9.1 uses DBid; other deployments may use DBId.
     ids = [v for k, v in identity.items() if k.casefold() == "dbid"]
     return all(value == acct_id for value in ids) if ids else not required
@@ -160,7 +163,7 @@ class KingdeeSessionManager:
         async with httpx.AsyncClient(
             timeout=30,
             proxy=None,
-            transport=httpx.AsyncHTTPTransport(http1=True),
+            transport=ha_transport.transport(http1=True),
         ) as client:
             resp = await client.post(
                 self._login_url(),
@@ -175,7 +178,8 @@ class KingdeeSessionManager:
                     f"{data.get('Message', 'unknown error')}"
                 )
             identity = data.get("Context") or {}
-            if not account_matches(identity, key.acct_id, required=bool(key.center_id)):
+            if not account_matches(identity, key.acct_id, required=bool(key.center_id),
+                                   expected_name=cfg.expected_center_name):
                 raise PermissionError("Unexpected ERP data center")
             if key.expected_uid and int(identity.get("UserId") or 0) != key.expected_uid:
                 raise PermissionError("ERP identity changed; rebind required")

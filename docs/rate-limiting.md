@@ -1,6 +1,6 @@
 # Lightweight Rate Limiting Strategy
 
-> Legacy Bearer reference. For OAuth deployments, see [deployment.md](deployment.md) and [oauth-gateway.md](oauth-gateway.md).
+> Legacy Bearer configuration reference. For the shared scheduler and the HA production settings, see [HA release](ha-release.md). For single-instance OAuth deployment, see [deployment.md](deployment.md).
 
 This deployment targets 10-20 MCP clients with short bursts around 100 concurrent incoming requests.
 The lightweight gateway should absorb bursts and avoid forwarding them directly to Kingdee WebAPI.

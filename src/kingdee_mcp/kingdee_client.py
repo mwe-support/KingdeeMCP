@@ -7,6 +7,7 @@ from typing import Any
 from uuid import uuid4
 
 import httpx
+from . import ha_transport
 
 from .access_log import record_upstream_status, upstream_request_headers
 from .auth import OperatorContext
@@ -110,11 +111,18 @@ class KingdeeWebAPIClient:
                 return (await self._session_manager.verified_entry(context, entry.cookie_header)).session_id
         return await self._session_manager.refresh_session(context.kingdee_username)
 
+    async def _verify_actor(self, context):
+        from . import ha_store
+        if ha_store.enabled():
+            await asyncio.to_thread(self.check, context)
+        else:
+            self.check(context)
+
     async def cookie_header(self, context: OperatorContext) -> str:
         if self.budget:
-            self.check(context)
+            await self._verify_actor(context)
             entry = await self._session_manager.verified_entry(context)
-            self.check(context)
+            await self._verify_actor(context)
             return entry.cookie_header
         cookie = await self._session_manager.get_cookie_header(context.kingdee_username)
         if context.expected_user_id:
@@ -123,9 +131,9 @@ class KingdeeWebAPIClient:
 
     async def refresh_cookie_header(self, context: OperatorContext, expired_cookie=None) -> str:
         if self.budget:
-            self.check(context)
+            await self._verify_actor(context)
             entry = await self._session_manager.verified_entry(context, expired_cookie)
-            self.check(context)
+            await self._verify_actor(context)
             return entry.cookie_header
         cookie = await self._session_manager.refresh_cookie_header(context.kingdee_username)
         if context.expected_user_id:
@@ -171,7 +179,7 @@ class KingdeeWebAPIClient:
             async with httpx.AsyncClient(
                 timeout=self.timeout,
                 proxy=None,
-                transport=httpx.AsyncHTTPTransport(http1=True),
+                transport=ha_transport.transport(http1=True),
             ) as client:
                 cookie_header = await self.cookie_header(context)
                 context.check_grant()
@@ -191,7 +199,7 @@ class KingdeeWebAPIClient:
                     )
                 result = _record_response(resp, decode=True)
                 if self.budget:
-                    self.check(context)
+                    await self._verify_actor(context)
                 return result
 
     async def raw(self, ep_key: str, form_id: str, data_obj: dict[str, Any], context: OperatorContext) -> Any:
@@ -200,7 +208,7 @@ class KingdeeWebAPIClient:
             async with httpx.AsyncClient(
                 timeout=self.timeout,
                 proxy=None,
-                transport=httpx.AsyncHTTPTransport(http1=True),
+                transport=ha_transport.transport(http1=True),
             ) as client:
                 cookie_header = await self.cookie_header(context)
                 context.check_grant()
@@ -226,7 +234,7 @@ class KingdeeWebAPIClient:
                     )
                 result = _record_response(resp, decode=True)
                 if self.budget:
-                    self.check(context)
+                    await self._verify_actor(context)
                 return result
 
     async def view(self, form_id: str, bill_id: str, context: OperatorContext) -> Any:
@@ -240,7 +248,7 @@ class KingdeeWebAPIClient:
             raise PermissionError("Workflow approver must be the authenticated Kingdee user")
         async with self._semaphore():
             async with httpx.AsyncClient(timeout=self.timeout, proxy=None,
-                                         transport=httpx.AsyncHTTPTransport(http1=True)) as client:
+                                         transport=ha_transport.transport(http1=True)) as client:
                 cookie_header = await self.cookie_header(context)
                 business_json = json.dumps(payload, ensure_ascii=False)
                 envelope = {
@@ -258,7 +266,7 @@ class KingdeeWebAPIClient:
                                                      payload, rid=envelope["rid"]))
                 result = _record_response(response, decode=True)
                 if self.budget:
-                    self.check(context)
+                    await self._verify_actor(context)
                 return result
 
 

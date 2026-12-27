@@ -17,6 +17,7 @@ from http.cookies import SimpleCookie
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
+from . import ha_transport
 from oauthlib.oauth2.rfc6749.grant_types.authorization_code import AuthorizationCodeGrant
 
 from .auth import AuthError
@@ -49,6 +50,7 @@ class Outcome(str, Enum):
     CREATED = "binding_success"
     BAD_CREDENTIALS = "invalid_credentials"
     USER_FAILED = "user_validation_failed"
+    ALLOWLIST_DENIED = "webapi_allowlist_denied"
     UNAUTHORIZED = "webapi_unauthorized"
     APP_FAILED = "webapi_login_failed"
     MISMATCH = "identity_mismatch"
@@ -225,30 +227,41 @@ def verify_account(cfg, username, password, post=httpx.post):
         subject = _verifying_subject.get()
         if subject is not None:
             check_staff_access(subject)
-        response = post(K3 + action + ".common.kdsvc",
+        trust = {"verify": ha_transport.trust()} if ha_transport.enabled() and post is httpx.post else {}
+        response = post(K3 + action + ".common.kdsvc", **trust,
                         json={"parameters": [cfg.acct_id, username, *fields, cfg.lcid]},
                         follow_redirects=False, trust_env=False, timeout=10)
         response.raise_for_status()
         result = response.json()
         if not isinstance(result, dict) or result.get("LoginResultType") != 1:
             if isinstance(result, dict):
-                detail = str(result.get("Message", "")).replace(" ", "")
+                detail = "".join(str(result.get("Message", "")).split()).casefold()
+                # Both login endpoints check the center's user list, independently of app grants.
+                if str(result.get("MessageCode", "")).strip() == "11" or "未指定允许调用webapi接口" in detail:
+                    raise Rejected(
+                        "该账号未获当前数据中心的 WebAPI 调用许可。请联系金蝶管理员将账号加入该中心的 WebAPI 用户白名单后再试。",
+                        Outcome.ALLOWLIST_DENIED,
+                    )
                 if action == "ValidateUser" and any(hint in detail for hint in (
                         "密码错误", "密码不正确", "密码有误", "密码不匹配", "用户名或密码无效")):
                     raise Rejected("金蝶账号或密码错误。请核对账号并重新输入密码。", Outcome.BAD_CREDENTIALS)
-                if action == "LoginByAppSecret" and any(hint in detail for hint in (
+                app_denied = "第三方应用" in detail and "不允许用户" in detail and "登录" in detail
+                if action == "LoginByAppSecret" and (app_denied or any(hint in detail for hint in (
                         "未授权", "没有授权", "不在授权", "未被授权", "不在指定用户",
-                        "不允许此用户", "未获得授权", "未对该用户授权", "不在应用授权范围")):
-                    raise Rejected("账号和密码已验证，但该账号不在 WebAPI 应用授权范围。请更换已授权账号，或联系金蝶管理员添加指定用户。", Outcome.UNAUTHORIZED)
+                        "不允许此用户", "未获得授权", "未对该用户授权", "不在应用授权范围",
+                        "未指定允许调用接口"))):
+                    raise Rejected("账号和密码已验证，但该账号不在 WebAPI 应用授权范围。请联系管理员在当前数据中心的"
+                                   "「第三方系统登录授权」中，将该账号添加到对应 MCP 应用的「指定用户登录」列表。", Outcome.UNAUTHORIZED)
             raise Rejected(error, Outcome.USER_FAILED if action == "ValidateUser" else Outcome.APP_FAILED)
         ctx = result.get("Context") or {}
         if not isinstance(ctx, dict) or str(ctx.get("UserName", "")).casefold() in {"administrator", "admin", "guest"}:
             raise Rejected("不能绑定系统账号。", Outcome.SYSTEM_ACCOUNT)
         uid = int(ctx.get("UserId") or 0)
-        if uid <= 0 or not account_matches(ctx, cfg.acct_id, required=bool(getattr(cfg, "center_id", ""))):
+        if uid <= 0 or not account_matches(ctx, cfg.acct_id, required=bool(getattr(cfg, "center_id", "")),
+                                           expected_name=getattr(cfg, "expected_center_name", "")):
             raise Rejected("无法确认金蝶用户或数据中心，未绑定。", Outcome.MISMATCH)
         return uid
-    uid = login("ValidateUser", [password], "金蝶账号或密码验证失败。请核对账号和密码后重新输入，若仍失败请确认账号是否启用。")
+    uid = login("ValidateUser", [password], "金蝶账号验证未通过，原因未确认。请核对数据中心和账号，或联系管理员检查登录限制。")
     app_uid = login("LoginByAppSecret", [cfg.app_id, cfg.app_secret],
                     "金蝶登录成功，但 WebAPI 应用登录失败。请管理员核对指定用户授权和应用配置。")
     if uid != app_uid:
@@ -275,7 +288,7 @@ def page(message, csrf="", username="", *, error=False, title="金蝶账号绑�
     [role=status]{{white-space:pre-line;overflow-wrap:anywhere}}
     [role=alert]{{color:#a02619;background:#fff0ed;padding:12px;border-left:3px solid #ba392e;
     white-space:pre-line;overflow-wrap:anywhere}}</style>
-    <main><b>Kingdee MCP</b><h1>{html.escape(title)}</h1>
+    <main><b>Kingdee MCP · MWE SSO</b><h1>{html.escape(title)}</h1>
     <p role="{'alert' if error else 'status'}">{html.escape(message)}</p>{form}</main></html>"""
 
 
@@ -447,6 +460,10 @@ class BindingFlow:
                             login.request.challenge, "S256", verifier)):
                     return 400, {"error": "invalid_grant"}
                 tokens = login.tokens
+                if self.accounts and not dynamic:
+                    current = self.accounts.authorization_stamp(login)
+                    if not current or login.approved != current:
+                        return 400, {"error": "invalid_grant"}
                 if dynamic:
                     audit.flow_id = login.flow_id
                     audit.link(client, login.family, "exchange_failed")
@@ -537,6 +554,8 @@ class BindingFlow:
                 return self.accounts.authenticated(ctx.operator, account, audit)
             audit.center_id = getattr(ctx, "center_id", "") or "production"
             login = Login(ctx.operator, request, tokens if request else {}, time.monotonic() + 300, audit.flow_id)
+            if self.accounts:
+                return self.accounts.start(login, audit)
             if ctx.kingdee_username or (self.centers and self.store.contexts(ctx.operator)):
                 audit.outcome = Outcome.EXISTING
                 return self.finish(login, audit)

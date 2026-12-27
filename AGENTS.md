@@ -8,8 +8,10 @@ KingdeeMCP.
 - The main and kingdee-oauth branches use the same gateway. Keep the single
   Casdoor issuer, audience and PKCE callback. Never copy the old MCP's tokens.
 - Each enabled center has its own systemd credential and separate ERP client.
-  Production is the default. History is always read-only. Sandbox is opt-in
-  and never a default. Do not route on a mutable global selection.
+  Production is the default. A historical center is always read-only. The
+  active_legacy policy is only for an explicitly authorized, still-active
+  history center. Sandbox is opt-in and never a default. Do not route on
+  a mutable global selection or widen inherited center permissions.
 - An authenticated subject alone has no ERP access. Verified bindings default
   to write unless an administrator restricts them. Keep single-center calls
   compatible, check the binding version again before dispatch, never retry
@@ -34,6 +36,12 @@ KingdeeMCP.
   Never log OAuth URLs, request bodies, credentials, approval codes or cookie headers.
 - Run the non-production suite in a clean environment:
   PYTHONPATH=src python -m pytest -q --ignore=tests/e2e tests
+- See docs/ha-release.md for shared PostgreSQL state and rolling release
+  checks. Keep the service single-active, retain shared write guards and
+  claims, and verify the effective runtime package against the release;
+  an old systemd bind mount can mask a new checkout.
+- Run HA lock and revocation tests only against disposable PostgreSQL with
+  mock ERP. Do not start integration tests against the live namespace.
 - Keep examples fictional. Do not stage local site policies, employee data, state
   databases, deployment credentials, audit files or session captures.
 

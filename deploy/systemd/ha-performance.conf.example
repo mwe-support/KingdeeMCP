@@ -1,0 +1,9 @@
+# Example only. Set the approved private paths and addresses before installation.
+[Service]
+Environment=MWE_STORE=postgres
+Environment=MWE_PG_HOST=127.0.0.1 MWE_PG_SCHEMA=mcp_live
+LoadCredential=mcp-db:/etc/kingdee-mcp-ha/mcp-db
+LoadCredential=erp-ca:/etc/kingdee-mcp-ha/erp-ca.pem
+Environment=MWE_ERP_DIRECT=1 MWE_ERP_CA=%d/erp-ca
+Environment=MCP_MAX_CONCURRENT_TOOLS=4 MCP_MAX_CONCURRENT_KINGDEE_REQUESTS=3
+Environment=MCP_TOOL_QUEUE_TIMEOUT_SECONDS=3 MCP_TOOL_CALL_TIMEOUT_SECONDS=45

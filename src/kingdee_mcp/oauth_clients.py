@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import sqlite3
+from . import ha_store
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -82,6 +83,14 @@ def digest(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+def binding_stamp(context, choices, centers):
+    # Preserve the existing DCR grant format; unbound centers are not permissions.
+    stamp = sorted((key, ctx.binding_version, ctx.expected_user_id, ctx.kingdee_username,
+                    sorted(ctx.allowed_tools), centers[key].config.acct_id if centers else "")
+                   for key, ctx in choices.items())
+    return digest(json.dumps([context.center_id, stamp]))
+
+
 def strict_object(items):
     result = dict(items)
     if len(result) != len(items):
@@ -139,6 +148,9 @@ class ClientStore:
         self.auth, self.path, self.providers = auth, path, providers
         self.cipher = Fernet(key)
         self.audience = digest(json.dumps([auth.issuer, auth.resource, auth.client_id]))
+        if ha_store.enabled():
+            ha_store.validate("oauth")
+            return
         with self.db() as db:
             db.executescript("""
               CREATE TABLE IF NOT EXISTS clients (
@@ -155,6 +167,10 @@ class ClientStore:
 
     @contextmanager
     def db(self, write=False):
+        if ha_store.enabled():
+            with ha_store.connect(write) as con:
+                yield con
+            return
         db = sqlite3.connect(self.path, timeout=2)
         try:
             db.row_factory = sqlite3.Row
@@ -213,10 +229,8 @@ class ClientStore:
             choices = {"production": ctx} if ctx.kingdee_username else {}
         if not choices:
             raise AuthError("Binding required")
-        stamp = sorted((k, v.binding_version, v.expected_user_id, v.kingdee_username,
-                        sorted(v.allowed_tools), self.auth.store.centers[k].config.acct_id
-                        if getattr(self.auth, "centers", None) else "") for k, v in choices.items())
-        return ctx, digest(json.dumps([ctx.center_id,stamp])), choices
+        centers = self.auth.store.centers if getattr(self.auth, "centers", None) else None
+        return ctx, binding_stamp(ctx, choices, centers), choices
 
     def snapshot(self, login):
         _, stamp, choices = self.identity(login.tokens["access_token"], login.subject)

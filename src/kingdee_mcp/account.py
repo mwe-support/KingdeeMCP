@@ -1,5 +1,6 @@
 """Browser-only, short-lived self-service. No credentials in URLs or hidden fields."""
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from urllib.parse import urlencode
 from html import escape
 from http.cookies import SimpleCookie
 import secrets
@@ -8,7 +9,8 @@ import time
 import httpx
 
 from .auth import AuthError
-from .binding import ACCOUNT, COOKIE, ORIGIN, Outcome, Rejected, fields, verify_account, verify_for
+from .binding import ACCOUNT, COOKIE, ORIGIN, Login, Outcome, Rejected, fields, verify_account, verify_for
+from .oauth_clients import binding_stamp
 
 
 @dataclass(frozen=True)
@@ -22,6 +24,8 @@ class Screen:
     message: str = ""
     error: bool = False
     username: str = ""
+    login: Login | None = field(default=None, repr=False)
+    stamp: str = field(default="", repr=False)
 
 
 CSS = """
@@ -44,6 +48,15 @@ label{display:block;margin:16px 0}input:read-only{background:#f5f7fa}bdi{overflo
 [role=status],[role=alert]{padding:12px 16px;border-left:3px solid #008279;background:#e2f5f0;margin-bottom:18px}
 [role=alert]{color:#96232b;background:#ffebeb;border-color:#b23338}
 .detail{max-width:510px;margin:0 auto}.end{font-size:14px;margin:0 0 0 auto}
+h2,.callback{overflow-wrap:anywhere}.callback{font:13px/1.6 monospace;color:#425d69}
+.client{border-bottom:1px solid #d7e0e6;padding:0 0 16px;margin-bottom:18px}
+.title .status{margin-left:auto;font-size:14px;font-weight:600;color:#006b65}
+.title .pending{color:#637683}.history{color:#24547e;background:#e9f1fa}
+.authorize{justify-content:flex-end}button:disabled{cursor:not-allowed;color:#566872;background:#e2e8eb;border-color:#d2dce0}
+button:focus-visible,input:focus-visible,a:focus-visible{outline:3px solid #3478be;outline-offset:3px}
+@media(max-width:420px){nav{height:auto;padding-block:12px;gap:8px}nav span{font-size:12px}
+.title{gap:6px}.title .tag{padding:2px 5px;font-size:12px}.title .status{font-size:13px}
+.authorize button{flex:1}h2{font-size:16px}h1{font-size:23px}}
 @media(max-width:540px){nav,main{padding-left:16px;padding-right:16px}main{padding-top:26px}
 article{padding:16px}.actions{gap:8px}button{font-size:14px;padding:8px 11px}.end{margin-left:0}}
 """
@@ -55,7 +68,7 @@ def layout(title, content, message="", error=False):
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>{title} · Kingdee MCP</title><style>{CSS}</style></head>
     <body><header><nav><strong class="logo">K</strong><strong>Kingdee MCP</strong>
-    <span>钉钉身份已验证</span></nav></header><main><h1>{title}</h1>{notice}{content}</main></body></html>"""
+    <span>MWE SSO · 钉钉已验证</span></nav></header><main><h1>{title}</h1>{notice}{content}</main></body></html>"""
 
 
 def render(screen, centers, preferred, csrf):
@@ -68,12 +81,18 @@ def render(screen, centers, preferred, csrf):
         for key, item in centers.items():
             bound = bool(item["version"])
             test = item["environment"] == "test"
-            tag = '<span class="tag test">测试环境</span>' if test else ""
+            label = {"historical": "已归档", "active_legacy": "在用旧账套",
+                     "production": "正式中心", "test": "测试环境"}[item["environment"]]
+            style = "test" if test else "history" if item["environment"] in {"historical", "active_legacy"} else ""
+            tag = f'<span class="tag {style}">{label}</span>'
             if key == preferred and bound and item["editable"]:
                 tag += '<span class="tag">默认查询</span>'
             name = escape(item["name"])
             user = escape(item["username"])
-            role = "读写" if item["role"] == "write" else "只读"
+            role = "可读写" if item["role"] == "write" else "只读"
+            status = "已绑定" if bound else "未绑定"
+            if not item["editable"]:
+                status = "不可用"
             actions = ""
             if not item["editable"]:
                 info = "暂不可用，请联系管理员"
@@ -83,15 +102,27 @@ def render(screen, centers, preferred, csrf):
                     actions += button("default", "设为默认")
                 actions += button("rebind", "重新绑定") + button("remove", "解除绑定", "danger")
             else:
-                info = f"未绑定　·　{role}"
+                info = f"绑定后权限：{role}"
                 actions = button("add", "绑定账号", "primary")
             if actions:
                 actions = f"""<form class="actions" method="post" action="{ACCOUNT}">{hidden}
                 <input type="hidden" name="center" value="{escape(key)}">
                 <input type="hidden" name="version" value="{item['version']}">{actions}</form>"""
-            blocks.append(f"""<article><div class="title"><h2>{name}</h2>{tag}</div>
+            blocks.append(f"""<article><div class="title"><h2>{name}</h2>{tag}
+                <span class="status {'' if bound and item['editable'] else 'pending'}">{status}</span></div>
                 <p class="muted">{info}</p>{actions}</article>""")
         content = "".join(blocks) or "<p>暂无可绑定的数据中心。</p>"
+        if screen.login:
+            callback = escape(screen.login.request.redirect, quote=True)
+            content = f"""<section class="client">继续后，以下已绑定账号将授权给本次登录的客户端。
+                <p class="callback">回调地址：<bdi>{callback}</bdi></p></section>""" + content
+            if not screen.stamp:
+                content += '<p class="muted">请至少绑定一个非测试数据中心。</p>'
+            content += f"""<form class="actions authorize" method="post" action="{ACCOUNT}">{hidden}
+                {button("deny", "取消授权")}
+                <button class="primary" name="action" value="continue" {'' if screen.stamp else 'disabled'}>继续授权</button>
+                </form>"""
+            return layout("数据中心授权", content, screen.message, screen.error)
         content += f'<form class="actions" method="post" action="{ACCOUNT}">{hidden}{button("end", "结束管理", "end")}</form>'
         return layout("数据中心账号", content, screen.message, screen.error)
 
@@ -121,7 +152,54 @@ class AccountFlow:
     def __init__(self, flow):
         self.flow, self.store = flow, flow.store
 
+    def authorization_stamp(self, login):
+        choices = self.store.contexts(login.subject)
+        if not choices.keys() & {"production", "history"}:
+            return ""
+        ctx = self.store.select(login.subject, choices=choices)
+        return binding_stamp(ctx, choices, self.store.centers)
+
+    def start(self, login, audit):
+        audit.center_id = None
+        audit.outcome = Outcome.MANAGE
+        if login.request and login.request.client != self.flow.auth.client_id:
+            login = replace(login, family=secrets.token_urlsafe(24))
+            audit.link(login.request.client, login.family, "consent_shown")
+        return self.redirect(Screen(subject=login.subject, flow_id=login.flow_id, deadline=login.deadline,
+                                    login=login if login.request else None))
+
+    def decide(self, screen, action, audit):
+        login = screen.login
+        if not login or screen.action != "list" or screen.subject != login.subject:
+            raise AuthError()
+        request = login.request
+        dynamic = request.client != self.flow.auth.client_id
+        if dynamic and not self.flow.clients.allowed(request.client, request.redirect):
+            raise AuthError()
+        if time.monotonic() >= login.deadline:
+            raise Rejected("本次授权已超时，请从客户端重新发起。", Outcome.EXPIRED)
+        audit.redirect = request.redirect
+        if action == "deny":
+            audit.outcome = Outcome.DENIED
+            if dynamic:
+                audit.link(request.client, login.family, "consent_denied")
+            return 303, "", request.redirect + "?" + urlencode(dict(
+                error="access_denied", state=request.state, iss=self.flow.auth.resource))
+        if not screen.stamp or self.authorization_stamp(login) != screen.stamp:
+            raise AuthError()
+        ctx = self.flow.auth.authenticate("Bearer " + login.tokens["access_token"])
+        if ctx.operator != login.subject or self.authorization_stamp(login) != screen.stamp:
+            raise AuthError()
+        if time.monotonic() >= login.deadline:
+            raise Rejected("本次授权已超时，请从客户端重新发起。", Outcome.EXPIRED)
+        audit.outcome = Outcome.CONSENT
+        if dynamic:
+            audit.link(request.client, login.family, "consent_accepted")
+        return self.flow.complete(replace(login, approved=screen.stamp))
+
     def redirect(self, screen):
+        if screen.login and screen.action == "list":
+            screen = replace(screen, stamp=self.authorization_stamp(screen.login))
         remaining = screen.deadline - time.monotonic()
         if remaining <= 0:
             raise Rejected("本次账号管理已过期，请重新进入。", Outcome.EXPIRED)
@@ -132,8 +210,8 @@ class AccountFlow:
         if screen.subject and screen.subject != subject:
             raise Rejected("钉钉身份不一致，未修改绑定。", Outcome.DENIED)
         audit.outcome = Outcome.MANAGE
-        return self.redirect(replace(screen, subject=subject, flow_id=audit.flow_id,
-                                     deadline=time.monotonic()+300))
+        deadline = screen.deadline if screen.login else time.monotonic() + 300
+        return self.redirect(replace(screen, subject=subject, flow_id=audit.flow_id, deadline=deadline))
 
     def handle(self, method, path, headers, body, audit):
         try:
@@ -152,6 +230,10 @@ class AccountFlow:
                     return self.flow.start_oauth(None, audit, Screen())
                 _, _, csrf, screen = item
                 visible = self.store.visible(screen.subject)
+                if screen.login and screen.action == "list":
+                    if self.authorization_stamp(screen.login) != screen.stamp:
+                        raise AuthError()
+                    audit.redirect = screen.login.request.redirect
                 audit.flow_id = screen.flow_id
                 audit.identify(screen.subject)
                 audit.outcome = Outcome.MANAGE
@@ -182,9 +264,11 @@ class AccountFlow:
     def submit(self, screen, data, audit):
         subject = screen.subject
         action = data["action"]
-        home = Screen(subject=subject, deadline=screen.deadline, flow_id=screen.flow_id)
+        home = Screen(subject=subject, deadline=screen.deadline, flow_id=screen.flow_id, login=screen.login)
+        if action in {"continue", "deny"}:
+            return self.decide(screen, action, audit)
         audit.outcome = Outcome.MANAGE
-        if action == "end":
+        if action == "end" and not screen.login:
             return 200, "", layout("已结束账号管理", f'<a href="{ACCOUNT}">重新进入</a>')
         if action == "cancel":
             return self.redirect(home)
@@ -225,8 +309,8 @@ class AccountFlow:
                 raise AuthError()
             if not username or not data.get("password"):
                 raise Rejected("请填写账号和密码。")
-            self.flow.limit("sub:"+subject, 3)
-            self.flow.limit("account:"+username.casefold(), 3)
+            self.flow.limit(f"sub:{key}:{subject}", 3)
+            self.flow.limit(f"account:{key}:{username.casefold()}", 3)
             self.flow.limit("all", 30)
             with self.flow.centers.budget.binding(key):
                 uid = verify_for(subject, verify_account, self.store.centers[key].config, username, data["password"])
@@ -236,7 +320,10 @@ class AccountFlow:
         except (httpx.HTTPError, TimeoutError, TypeError, ValueError) as exc:
             audit.outcome = Outcome.TIMEOUT if isinstance(exc, (TimeoutError,httpx.TimeoutException)) else Outcome.UNAVAILABLE
             return self.redirect(replace(screen, message="金蝶服务暂时不可用，请稍后重试。", error=True))
+        if time.monotonic() >= screen.deadline:
+            raise Rejected("验证已超时，请重新登录。", Outcome.EXPIRED)
         self.store.update_account(subject, key, screen.action, version, username, uid)
         audit.created = screen.action == "add"
         audit.outcome = Outcome.CREATED if audit.created else Outcome.REBOUND
-        return self.redirect(replace(home, message="绑定已更新，请在 MCP 客户端刷新工具列表。"))
+        message = "绑定已更新。" if screen.login else "绑定已更新，请在 MCP 客户端刷新工具列表。"
+        return self.redirect(replace(home, message=message))

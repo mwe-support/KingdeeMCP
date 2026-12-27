@@ -22,7 +22,9 @@ from kingdee_mcp.access_log import (
 )
 from kingdee_mcp.kingdee_client import KingdeeWebAPIClient
 from kingdee_mcp.light_tools import build_core_read_tools
-from kingdee_mcp.mcp_lite import CloudflareOriginServer, _build_http_handler, create_http_server
+from kingdee_mcp.mcp_lite import (
+    CloudflareOriginServer, _build_http_handler, access_response_status, create_http_server,
+)
 from tests.test_lightweight_mcp import make_app, service_config, write_token_config
 
 
@@ -87,8 +89,18 @@ def test_structured_access_log_records_tool_call_and_request_id(
     assert event["status"] == "success"
     assert event["http_status"] == 200
     assert event["error_type"] is None
+    assert event["perf"]["kind"] == "read"
+    assert all(event["perf"][stage] >= 0 for stage in ("tool_wait_ms", "handler_ms"))
     assert "valid-token" not in lines[0]
     assert "Authorization" not in lines[0]
+
+
+def test_unknown_write_outcome_is_not_logged_as_success():
+    result = {"result": {"isError": False, "structuredContent": {
+        "success": False, "outcome": "unknown", "retry_write": False,
+        "error": {"type": "unverified", "message": "synthetic"},
+    }}}
+    assert access_response_status(200, result, "tools/call") == ("error", "unverified")
 
 
 def test_invalid_request_id_is_replaced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

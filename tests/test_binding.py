@@ -283,11 +283,13 @@ def test_audit_failure_classes(tmp_path, monkeypatch, reason, outcome):
 
 
 @pytest.mark.parametrize("responses,message", [
-    ([{"LoginResultType":0, "Message":"wrong private password"}], "账号或密码验证失败"),
+    ([{"LoginResultType":0, "Message":"wrong private password"}], "账号验证未通过，原因未确认"),
     ([{"LoginResultType":0, "Message":"用户名或密码错误"}], "账号或密码错误"),
     ([ok(31), {"LoginResultType":0, "Message":"用户不在应用授权范围"}], "不在 WebAPI 应用授权范围"),
     ([ok(31), {"LoginResultType":0, "Message":"该用户未授权"}], "不在 WebAPI 应用授权范围"),
     ([ok(31), {"LoginResultType":0, "Message":"app config"}], "应用配置"),
+    ([{"LoginResultType":0, "MessageCode":11}], "WebAPI 用户白名单"),
+    ([ok(31), {"LoginResultType":0, "Message":"该第三方应用不允许用户登录"}], "指定用户登录"),
 ])
 def test_retry_in_same_login(tmp_path, monkeypatch, responses, message):
     flow, first, params = start(tmp_path)

@@ -11,7 +11,7 @@ from typing import Any, Awaitable, Callable
 from .auth import AuthError, OperatorContext
 from .kingdee_client import KingdeeWebAPIClient, metadata_summary, rows, simplify_view_result
 from .workflow import READ_TOOL_NAMES as WORKFLOW_READ_TOOL_NAMES, WorkflowService
-from . import workflow_termination
+from . import voucher_generation, voucher_preflight, workflow_termination
 
 ToolHandler = Callable[[dict[str, Any], OperatorContext], Awaitable[dict[str, Any]]]
 
@@ -278,7 +278,7 @@ def build_core_read_tools(client: KingdeeWebAPIClient) -> dict[str, ToolDefiniti
 
     tools = {
         "kingdee_smoke_test": ToolDefinition("kingdee_smoke_test", "Check MCP auth, mapped Kingdee user login, service limits, and optional tiny read-only query.", smoke_schema(), smoke),
-        "kingdee_query_bills": ToolDefinition("kingdee_query_bills", "通用单据查询，按表单编码、字段、过滤条件和分页返回数据。", query_schema(required_form=True), query_bills),
+        "kingdee_query_bills": ToolDefinition("kingdee_query_bills", "通用单据查询，按表单编码、字段、过滤条件和分页返回数据。", query_schema(required_form=True, batch=True), query_bills),
         "kingdee_view_bill": ToolDefinition("kingdee_view_bill", "按表单编码和 FID 查看单据详情。", view_schema(), view_bill),
         "kingdee_query_purchase_orders": ToolDefinition("kingdee_query_purchase_orders", "查询采购订单列表。", query_schema(required_form=False), purchase_orders),
         "kingdee_query_purchase_order_progress": ToolDefinition("kingdee_query_purchase_order_progress", "查询采购订单收料和入库进度。", purchase_progress_schema(), purchase_progress),
@@ -416,7 +416,7 @@ def bool_prop(description: str = "", default: bool = False) -> dict[str, Any]:
     return {"type": "boolean", "default": default, "description": description}
 
 
-def query_schema(*, required_form: bool) -> dict[str, Any]:
+def query_schema(*, required_form: bool, batch: bool = False) -> dict[str, Any]:
     props = {
         "form_id": string_prop("表单编码", "" if not required_form else None, required=required_form),
         "filter_string": string_prop("过滤条件", ""),
@@ -425,6 +425,14 @@ def query_schema(*, required_form: bool) -> dict[str, Any]:
         "start_row": int_prop("起始行号", 0, minimum=0),
         "limit": int_prop("返回条数", 20, minimum=1, maximum=100),
     }
+    if batch:
+        props["bill_numbers"] = {"type": "array", "minItems": 1, "maxItems": 50,
+            "items": {"type": "string", "pattern": "^[A-Za-z0-9_.㐀-䶿一-鿿-]{1,64}$"},
+            "description": "Optional SAL_SaleOrder / PUR_PurchaseOrder numbers. No filter_string. Result is paginated."}
+        props["order_string"].pop("default", None)
+        props["field_keys"].pop("default", None)
+        props["order_string"]["description"] += " (BD_Material: FMaterialId DESC, otherwise FID DESC)"
+        props["field_keys"]["description"] += " (BD_Material: FMaterialId,FNumber,FName,FSpecification; otherwise FID,FBillNo,FDate,FDocumentStatus)"
     return object_schema(props, ["form_id"] if required_form else [])
 
 
@@ -587,6 +595,7 @@ MIGRATED_WRITE_TOOL_NAMES = frozenset(
         "kingdee_push_and_audit",
         "kingdee_workflow_approve",
         workflow_termination.TOOL,
+        voucher_preflight.TOOL,
         "kingdee_save_asset",
         "kingdee_push_stock_transfer",
         "kingdee_save_cost_adjustment",
@@ -1138,6 +1147,11 @@ def build_migrated_lightweight_tools(client: KingdeeWebAPIClient, *, existing: d
         )
 
     workflow = WorkflowService(client)
+
+    check_vouchers = voucher_generation.VoucherTool(client)
+
+    tools[voucher_preflight.TOOL] = ToolDefinition(
+        voucher_preflight.TOOL, voucher_preflight.DESCRIPTION, voucher_preflight.SCHEMA, check_vouchers)
 
     recent_terminations = {}
 

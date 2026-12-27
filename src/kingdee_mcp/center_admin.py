@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import sqlite3
+from . import ha_store
 import httpx
 from pathlib import Path
 
@@ -66,11 +67,11 @@ def main():
     root = Path("/etc/kingdee-mcp-new")
     db = Path("/var/lib/kingdee-mcp-new/bindings.sqlite3")
     issuer = SITE.issuer
-    with sqlite3.connect(db.as_uri()+"?mode=ro", uri=True) as conn:
-        if conn.execute("PRAGMA user_version").fetchone()[0] != 2:
+    with (ha_store.connect() if ha_store.enabled() else sqlite3.connect(db.as_uri()+"?mode=ro", uri=True)) as conn:
+        if not ha_store.enabled() and conn.execute("PRAGMA user_version").fetchone()[0] != 2:
             parser.error("start the P2 service before using this command")
         if args.action == "list":
-            conn.row_factory = sqlite3.Row
+            if not ha_store.enabled(): conn.row_factory = sqlite3.Row
             for row in conn.execute("""SELECT subject,center_id,username,profile,enabled,binding_version
                                        FROM bindings WHERE issuer=? ORDER BY center_id,subject""", (issuer,)):
                 print(json.dumps(dict(row), ensure_ascii=False))
